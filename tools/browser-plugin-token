@@ -1,0 +1,36 @@
+#!/bin/bash
+# Print the browser bridge URL and token for the extension's Connection tab.
+#
+# The plugin generates a token on first run and persists it to
+#   ~/.local/state/opencode-browser/bridge.json
+# so it survives reboots — you paste it into the extension once, not every
+# session. That file is the reliable source; the startup log is the fallback.
+#
+# The token is a credential: it authorises control of a real browser profile.
+# It is printed to your terminal only, never logged or committed.
+
+set -euo pipefail
+
+STATE="$HOME/.local/state/opencode-browser/bridge.json"
+LEGACY="/tmp/opencode-browser-bridge.json"
+PORT="${BROWSER_BRIDGE_PORT:-4517}"
+
+for f in "$STATE" "$LEGACY"; do
+  if [ -f "$f" ] && command -v jq >/dev/null 2>&1; then
+    tok="$(jq -r '.token // empty' "$f" 2>/dev/null || true)"
+    prt="$(jq -r '.port // empty' "$f" 2>/dev/null || true)"
+    if [ -n "$tok" ]; then
+      echo "bridge URL: ws://127.0.0.1:${prt:-$PORT}"
+      echo "token:      $tok"
+      echo
+      echo "source: $f"
+      echo "In the extension: Connection tab -> paste both -> Save & reconnect"
+      exit 0
+    fi
+  fi
+done
+
+echo "no bridge token found yet — it is generated when opencode starts." >&2
+echo "start opencode with the plugin loaded, then run this again." >&2
+echo "(also logged by the plugin as paste_into_extension)" >&2
+exit 1

@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""
+opencode-provider-del -- completely remove an OpenCode provider.
+
+Deleting a provider from auth.json is NOT enough. OpenCode keeps provider
+state in several independent places, and the leftovers keep the provider
+visible in `/models`, in `opencode models`, and in every tool that reads
+them. This removes the provider from all of them in one go:
+
+  1. credentials        $XDG_DATA_HOME/opencode/auth.json
+  2. global config      $XDG_CONFIG_HOME/opencode/opencode.json(c)   provider.<id>
+  3. project config(s)  opencode.json(c) / .opencode/opencode.json(c)
+                        from --dir (default: cwd) up to the filesystem root
+
+Each file is backed up before it is written, writes are atomic, and JSONC
+comments and formatting are preserved wherever the edit can be done as a
+surgical text removal.
+
+Deliberately NOT touched:
+  * $XDG_CACHE_HOME/opencode/models.json -- the models.dev catalog. This is
+    global reference data, regenerated automatically, and legitimately
+    contains every known provider including the one being removed. Reported
+    for information only.
+  * the session database, service registration, and installed packages.
+
+Exit status:
+  0  the provider is absent when the tool exits (also: already clean)
+  1  error, or the run was aborted
+  2  verification failed -- the provider is still listed after the purge
+
+Examples:
+  opencode-provider-del google              # remove, with confirmation
+  opencode-provider-del --list google       # report only, never modify
+  opencode-provider-del -n google           # dry run: show the plan
+  opencode-provider-del -y --global-only google
+  opencode-provider-del --selftest          # run this tool's regression tests
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+VERSION = "1.1.0"
+PROVIDER_KEYS = ("provider", "providers")
+
+
+# --------------------------------------------------------------------------
+# terminal helpers
+# --------------------------------------------------------------------------
+
+def _tty() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def c(text: str, code: str) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if _tty() else str(text)
+
+
+def bold(s): return c(s, "1")
+def dim(s): return c(s, "2")
+def red(s): return c(s, "31")
+def yellow(s): return c(s, "33")
+def green(s): return c(s, "32")
+def cyan(s): return c(s, "36")
+
+
+def die(msg: str, code: int = 1):
+    print(f"{red('error:')} {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg: str):
+    print(f"{yellow('warning:')} {msg}", file=sys.stderr)
+
+
+def note(msg: str):
+    print(f"{dim('note:')} {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# paths
+# --------------------------------------------------------------------------
+
+def _xdg(name: str, fallback: str) -> str:
+    value = os.environ.get(name)
+    return value if value else fallback
+
+
+def _home() -> str:
+    return os.path.expanduser("~")
+
+
+def auth_path() -> str:
+    return os.path.join(
+        _xdg("XDG_DATA_HOME", os.path.join(_home(), ".local", "share")),
+        "opencode", "auth.json",
+    )
+
+
+def global_config_dir() -> str:
+    return os.path.join(_xdg("XDG_CONFIG_HOME", os.path.join(_home(), ".config")), "opencode")
+
+
+def global_config_paths() -> list[str]:
+    d = global_config_dir()
+    return [os.path.join(d, n) for n in ("opencode.json", "opencode.jsonc")]
+
+
+def models_cache_path() -> str:
+    return os.path.join(_xdg("XDG_CACHE_HOME", os.path.join(_home(), ".cache")), "opencode", "models.json")
+
+
+def discover_project_configs(start: str) -> list[str]:
+    """Mirror OpenCode's config discovery: walk from `start` to the root and
+    collect every direct and `.opencode/` config file."""
+    found: list[str] = []
+    cur = os.path.abspath(start)
+    while True:
+        for name in ("opencode.json", "opencode.jsonc"):
+            direct = os.path.join(cur, name)
+            if os.path.isfile(direct):
+                found.append(direct)
+            nested = os.path.join(cur, ".opencode", name)
+            if os.path.isfile(nested):
+                found.append(nested)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return found
+
+
+# --------------------------------------------------------------------------
+# jsonc text handling
+# --------------------------------------------------------------------------
+
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas, respecting strings."""
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def load_jsonc(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        return json.loads(strip_jsonc(text))
+    except json.JSONDecodeError as exc:
+        die(f"{path} is not valid JSON even after comment stripping: {exc}")
+
+
+def has_comments(text: str) -> bool:
+    return strip_jsonc(text) != text
+
+
+# --- surgical member removal, so user comments and formatting survive -------
+
+def _skip_string(s: str, i: int) -> int:
+    """s[i] is the opening quote; return the index just past the closing one."""
+    i += 1
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _skip_ws(s: str, i: int) -> int:
+    """Skip whitespace and JSONC comments."""
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "/":
+            i += 2
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (s[i] == "*" and s[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        break
+    return i
+
+
+def _scan_value(s: str, i: int) -> int:
+    """Return the index just past the JSON value beginning at/after s[i]."""
+    n = len(s)
+    i = _skip_ws(s, i)
+    if i >= n:
+        return i
+    ch = s[i]
+    if ch == '"':
+        return _skip_string(s, i)
+    if ch in "{[":
+        depth = 0
+        while i < n:
+            if s[i] == '"':
+                i = _skip_string(s, i)
+                continue
+            if s[i] in "{[":
+                depth += 1
+            elif s[i] in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        return n
+    while i < n and s[i] not in ",}]\r\n":
+        i += 1
+    return i
+
+
+class _Member:
+    __slots__ = ("key", "key_start", "value_start", "value_end", "sep_end")
+
+    def __init__(self, key, key_start, value_start, value_end, sep_end):
+        self.key = key
+        self.key_start = key_start
+        self.value_start = value_start
+        self.value_end = value_end
+        self.sep_end = sep_end
+
+
+def _iter_members(s: str, obj_open: int):
+    """Yield one _Member per entry of the object whose '{' is at obj_open.
+
+    sep_end is just past the trailing comma when the member has one, and equal
+    to value_end when it does not -- which is what makes clean removal of the
+    final member possible.
+    """
+    n = len(s)
+    i = obj_open + 1
+    while True:
+        i = _skip_ws(s, i)
+        while i < n and s[i] == ",":
+            i = _skip_ws(s, i + 1)
+        if i >= n or s[i] == "}":
+            return
+        if s[i] != '"':
+            i += 1
+            continue
+        key_start = i
+        key_end = _skip_string(s, i)
+        try:
+            key = json.loads(s[key_start:key_end])
+        except json.JSONDecodeError:
+            key = None
+        j = _skip_ws(s, key_end)
+        if j < n and s[j] == ":":
+            j += 1
+        value_start = _skip_ws(s, j)
+        value_end = _scan_value(s, value_start)
+        sep_end = value_end
+        k = _skip_ws(s, value_end)
+        if k < n and s[k] == ",":
+            sep_end = k + 1
+        yield _Member(key, key_start, value_start, value_end, sep_end)
+        i = value_end
+
+
+def _find_member(s: str, obj_open: int, key: str):
+    for mem in _iter_members(s, obj_open):
+        if mem.key == key:
+            return mem
+    return None
+
+
+def _root_open(text: str) -> int | None:
+    i = _skip_ws(text, 0)
+    return i if i < len(text) and text[i] == "{" else None
+
+
+def remove_member(text: str, obj_open: int, key: str):
+    """Delete one member from the object at obj_open.
+
+    Returns (new_text, removed). Comments and formatting elsewhere are kept
+    byte-for-byte.
+    """
+    members = list(_iter_members(text, obj_open))
+    for idx, mem in enumerate(members):
+        if mem.key != key:
+            continue
+        if mem.sep_end > mem.value_end:
+            # has a trailing comma: take the member and its comma
+            a, b = mem.key_start, mem.sep_end
+        elif idx > 0:
+            # last member, no trailing comma: also eat the preceding comma,
+            # otherwise the map is left with one
+            a, b = members[idx - 1].value_end, mem.value_end
+        else:
+            a, b = mem.key_start, mem.value_end
+        return text[:a] + text[b:], True
+    return text, False
+
+
+def strip_provider(text: str, provider_id: str):
+    """Remove provider_id from every `provider`/`providers` map in the file."""
+    root = _root_open(text)
+    if root is None:
+        return text, []
+    hits: list[str] = []
+    for name in PROVIDER_KEYS:
+        parent = _find_member(text, root, name)
+        if parent is None or text[parent.value_start:parent.value_start + 1] != "{":
+            continue
+        if _find_member(text, parent.value_start, provider_id) is None:
+            continue
+        text, removed = remove_member(text, parent.value_start, provider_id)
+        if removed:
+            hits.append(name)
+    return text, hits
+
+
+# --------------------------------------------------------------------------
+# file writes
+# --------------------------------------------------------------------------
+
+def backup(path: str) -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = f"{path}.bak-{stamp}"
+    n = 0
+    while os.path.exists(dest):
+        n += 1
+        dest = f"{path}.bak-{stamp}.{n}"
+    shutil.copy2(path, dest)
+    return dest
+
+
+# Retention applied to every backup this tool writes; raised by
+# --keep-backups in main(). Without it the `.bak-*` trail around auth.json and
+# every config tau can touch is unbounded -- and the pile is what buried the
+# old model names.
+KEEP_BACKUPS = 3
+
+
+def set_keep_backups(n: int) -> None:
+    global KEEP_BACKUPS
+    KEEP_BACKUPS = n
+
+
+def _bak_files(path: str) -> list[str]:
+    """Every `<path>.bak-*` sibling of `path`, oldest first (mtime, then name)."""
+    d, base = os.path.split(path)
+    prefix = base + ".bak-"
+    if not os.path.isdir(d):
+        return []
+    names = [n for n in os.listdir(d) if n.startswith(prefix)]
+    abs_names = [os.path.join(d, n) for n in names]
+    if not abs_names:
+        return []
+    abs_names.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    return abs_names
+
+
+def prune_backups(path: str, keep: int | None = None) -> list[str]:
+    """Keep the newest `keep` backup generations of `path`, delete the rest."""
+    keep = KEEP_BACKUPS if keep is None else keep
+    if keep < 0:
+        return []
+    files = _bak_files(path)
+    victims = files[:-keep] if keep else files
+    removed = []
+    for v in victims:
+        try:
+            os.remove(v)
+            removed.append(v)
+        except OSError as exc:
+            warn(f"could not remove stale backup {v}: {exc}")
+    return removed
+
+
+def write_text(path: str, text: str, do_backup: bool = True) -> tuple[str | None, bool]:
+    """Atomic write. Returns (backup_path, comments_stripped_flag)."""
+    with open(path, "r", encoding="utf-8") as fh:
+        original = fh.read()
+    # A surgical edit keeps comments; only a full JSON rewrite loses them.
+    stripped = has_comments(original) and not has_comments(text)
+    bak = backup(path) if do_backup else None
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    prune_backups(path, keep=KEEP_BACKUPS)
+    return bak, stripped
+
+
+# --------------------------------------------------------------------------
+# inspection
+# --------------------------------------------------------------------------
+
+class Finding:
+    def __init__(self, path, kind, detail, present, removable, text=None, hits=None):
+        self.path = path
+        self.kind = kind            # auth | config | catalog
+        self.detail = detail
+        self.present = present
+        self.removable = removable
+        self.text = text            # original file text, for surgical edits
+        self.hits = hits or []
+
+
+def inspect_auth(provider: str) -> Finding:
+    path = auth_path()
+    if not os.path.isfile(path):
+        return Finding(path, "auth", "file not found", False, False)
+    data = load_jsonc(path)
+    if provider not in data:
+        return Finding(path, "auth", "no credential entry", False, False)
+    entry = data.get(provider)
+    kind = entry.get("type", "?") if isinstance(entry, dict) else "entry"
+    return Finding(path, "auth", f"credential '{kind}'", True, True)
+
+
+def inspect_config(path: str, provider: str, removable: bool) -> Finding:
+    if not os.path.isfile(path):
+        return Finding(path, "config", "file not found", False, False)
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        data = json.loads(strip_jsonc(text))
+    except json.JSONDecodeError as exc:
+        return Finding(path, "config", f"unparseable: {exc}", False, False)
+    for name in PROVIDER_KEYS:
+        block = data.get(name)
+        if isinstance(block, dict) and provider in block:
+            entry = block[provider]
+            n = len(entry.get("models", {})) if isinstance(entry, dict) else 0
+            detail = f"{name}.{provider}" + (f" ({n} models)" if n else "")
+            return Finding(path, "config", detail, True, removable, text=text)
+    return Finding(path, "config", "no provider entry", False, False)
+
+
+def inspect_catalog(provider: str) -> Finding:
+    path = models_cache_path()
+    if not os.path.isfile(path):
+        return Finding(path, "catalog", "file not found", False, False)
+    data = load_jsonc(path)
+    if provider in data:
+        return Finding(path, "catalog", "present (reference data, left alone)", True, False)
+    return Finding(path, "catalog", "absent", False, False)
+
+
+def _query_models() -> tuple[bool | None, str, set[str]]:
+    """Ask the harness what it currently lists. Returns (ok, why, providers)."""
+    try:
+        proc = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=180)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return None, f"could not run `opencode models` ({exc})", set()
+    if proc.returncode != 0:
+        err = _ANSI.sub("", (proc.stderr or "").strip())
+        return None, err.splitlines()[-1] if err else f"`opencode models` exited {proc.returncode}", set()
+    providers = {line.strip().partition("/")[0] for line in proc.stdout.splitlines() if line.strip()}
+    return True, "", providers
+
+
+def provider_visible(provider: str, attempts: int = 4, delay: float = 2.0):
+    """Is the provider still listed?
+
+    Retries because the background service can serve config it loaded before
+    the edit; a freshly written config file does not rewind its memory.
+    """
+    last_why = ""
+    for attempt in range(max(1, attempts)):
+        ok, why, providers = _query_models()
+        if ok is None:
+            last_why = why
+        elif provider not in providers:
+            return False, ""
+        else:
+            last_why = ""
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    if last_why:
+        return None, last_why
+    return True, ""
+
+
+# --------------------------------------------------------------------------
+# report
+# --------------------------------------------------------------------------
+
+def render(findings: list[Finding], provider: str, as_json: bool) -> dict:
+    payload = {
+        "tool": "opencode-provider-del",
+        "version": VERSION,
+        "provider": provider,
+        "locations": [
+            {
+                "kind": f.kind,
+                "path": f.path,
+                "present": f.present,
+                "removable": f.removable,
+                "detail": f.detail,
+            }
+            for f in findings
+        ],
+    }
+    if as_json:
+        return payload
+    print(f"{bold('opencode-provider-del')} {dim(VERSION)}")
+    print(f"target: {cyan(provider)}")
+    print()
+    width = max(len(f.kind) for f in findings) if findings else 6
+    for f in findings:
+        if f.present and f.removable:
+            mark, colour = "FOUND", red
+        elif f.present:
+            mark, colour = "leave", yellow
+        else:
+            mark, colour = "absent", dim
+        print(f"  {f.kind:<{width}}  {colour(mark):<{len(colour(mark))}}  {f.path}")
+        print(f"  {'':<{width}}  {'':<5}  {dim(f.detail)}")
+    print()
+    return payload
+
+
+def auth_edit(provider: str) -> None:
+    path = auth_path()
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    data = json.loads(strip_jsonc(text))
+    data.pop(provider, None)
+    backup(path)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def selftest() -> int:
+    """Exercise the surgical editor against cases that have bitten before.
+
+    The important property: the result must be valid STRICT JSON. An earlier
+    version passed its own tests only because they validated through
+    strip_jsonc(), which silently swallows trailing commas -- and the editor
+    really was leaving one behind whenever the removed member was last in its
+    map.
+    """
+    failures = []
+
+    def check(name, text, pid, hits=1):
+        out, got = strip_provider(text, pid)
+        problems = []
+        if len(got) != hits:
+            problems.append(f"hits={got}, expected {hits}")
+        try:
+            data = json.loads(out)          # strict: no comment stripping
+        except Exception as exc:            # noqa: BLE001
+            problems.append(f"not strict JSON: {exc}")
+            data = {}
+        merged = {}
+        for k in PROVIDER_KEYS:
+            if isinstance(data.get(k), dict):
+                merged.update(data[k])
+        if pid in merged:
+            problems.append(f"{pid} still present")
+        if problems:
+            failures.append(f"{name}: " + "; ".join(problems))
+            print(f"  {red('FAIL')} {name}: " + "; ".join(problems))
+        else:
+            print(f"  {green('ok  ')} {name}")
+
+    print("surgical removal must yield strict JSON")
+    check("middle entry", '{"provider":{"a":{},"google":{"models":{}},"b":{}}}', "google")
+    check("first entry", '{"provider":{"google":{"models":{}},"b":{}}}', "google")
+    check("last entry (trailing-comma regression)",
+          '{"provider":{"a":{},"google":{"models":{}}}}', "google")
+    check("last entry, nested",
+          '{"x":1,"provider":{"a":{"models":{"m":{}}},"google":{"models":{"g":{}}}}}', "google")
+    check("only entry", '{"provider":{"google":{"models":{}}}}', "google")
+    check("absent", '{"provider":{"a":{}}}', "google", hits=0)
+    check("empty map", '{"provider":{}}', "google", hits=0)
+    check("plural key", '{"providers":{"google":{},"b":{}}}', "google")
+    check("both keys", '{"provider":{"google":{}},"providers":{"google":{}}}', "google", hits=2)
+
+    print("\ncomments must survive a JSONC edit")
+    # A JSONC input legitimately yields a JSONC output, so this asserts
+    # comment survival rather than strict-JSON validity.
+    t = ('{\n  // leading\n  "provider": {\n    "google": { /* inside */ "models": {} },\n'
+         '    "keepme": {}\n  },\n  "compaction": { "auto": true }\n}')
+    out, hits = strip_provider(t, "google")
+    problems = []
+    if len(hits) != 1:
+        problems.append(f"hits={hits}")
+    if "// leading" not in out:
+        problems.append("lost the outer comment")
+    if "/* inside */" in out:
+        problems.append("kept a comment belonging to the deleted member")
+    if "keepme" not in out or "compaction" not in out:
+        problems.append("lost a sibling key")
+    try:
+        json.loads(strip_jsonc(out))
+    except Exception as exc:                # noqa: BLE001
+        problems.append(f"result unparseable: {exc}")
+    if problems:
+        failures.append("comments: " + "; ".join(problems))
+        print(f"  {red('FAIL')} comments/siblings: " + "; ".join(problems))
+    else:
+        print(f"  {green('ok  ')} outer comment kept, deleted member's comment dropped, siblings intact")
+
+    print("\nbackup retention keeps the newest generations only")
+    import tempfile
+    workdir = tempfile.mkdtemp(prefix="provdel-selftest-")
+    try:
+        target = os.path.join(workdir, "auth.json")
+        for ts, tag in ((1717010100, "a"), (1717010200, "b"),
+                        (1717010300, "c"), (1717010400, "d")):
+            p = f"{target}.bak-{ts}"
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(tag)
+            os.utime(p, (ts, ts))
+        removed = prune_backups(target, keep=2)
+        left = [os.path.basename(x) for x in _bak_files(target)]
+        ok = (len(removed) == 2
+              and left == ["auth.json.bak-1717010300", "auth.json.bak-1717010400"])
+        if ok:
+            print(f"  {green('ok  ')} keep=2 removed the oldest 2, kept the newest 2")
+        else:
+            failures.append(f"retention: removed={removed} left={left}")
+            print(f"  {red('FAIL')} keep=2 -> removed={removed} left={left}")
+        if prune_backups(target, keep=0) == removed and _bak_files(target):
+            failures.append("retention: keep=0 did not purge")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print()
+    if failures:
+        print(f"{red(str(len(failures)) + ' failure(s)')}")
+        return 1
+    print(f"{green('all self-tests passed')}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="opencode-provider-del",
+        description="Completely remove an OpenCode provider: credentials, global "
+                    "config, and every project config.",
+        epilog="Leaves the models.dev catalog alone -- it is regenerated "
+               "reference data, not provider state.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("provider", nargs="?", help="provider id to remove, e.g. google")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run this tool's own regression tests and exit")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="show the plan and exit without writing")
+    ap.add_argument("-y", "--yes", action="store_true",
+                    help="do not ask for confirmation")
+    ap.add_argument("-l", "--list", action="store_true",
+                    help="report where the provider lives; never modify")
+    ap.add_argument("--global-only", action="store_true",
+                    help="skip the project config scan")
+    ap.add_argument("--dir", default=None, metavar="DIR",
+                    help="starting directory for the project scan (default: cwd)")
+    ap.add_argument("--config", action="append", default=[], metavar="PATH",
+                    help="extra config file to include (repeatable)")
+    ap.add_argument("--keep-auth", action="store_true",
+                    help="leave the credential in auth.json")
+    ap.add_argument("--keep-config", action="store_true",
+                    help="leave provider entries in config files")
+    ap.add_argument("--no-verify", action="store_true",
+                    help="skip the post-purge `opencode models` check")
+    ap.add_argument("--keep-backups", type=int, default=3, metavar="N",
+                    help="after every write, keep only the N newest backup "
+                         "generations of the file (default: 3); 0 purges every "
+                         "generation")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    if args.keep_backups < 0:
+        ap.error("--keep-backups must be 0 or more")
+    set_keep_backups(args.keep_backups)
+
+    if not args.provider:
+        ap.error("a provider id is required (or use --selftest)")
+
+    provider = args.provider.strip().strip("/")
+    if not provider or "/" in provider:
+        die(f"'{args.provider}' does not look like a provider id "
+            f"(expected something like 'google')")
+
+    # -- collect findings -------------------------------------------------
+    findings: list[Finding] = []
+    findings.append(inspect_auth(provider))
+
+    configs = [p for p in global_config_paths() if os.path.isfile(p)]
+    if not configs:
+        configs = [global_config_paths()[0]]
+    if not args.global_only:
+        configs += discover_project_configs(args.dir or os.getcwd())
+    for extra in args.config:
+        if extra not in configs:
+            configs.append(extra)
+    # de-duplicate, keep order
+    seen, ordered = set(), []
+    for p in configs:
+        if p not in seen:
+            seen.add(p)
+            ordered.append(p)
+    for p in ordered:
+        findings.append(inspect_config(p, provider, removable=not args.keep_config))
+
+    findings.append(inspect_catalog(provider))
+
+    payload = render(findings, provider, args.json)
+
+    def finish(code: int, status: str, **extra) -> int:
+        payload["status"] = status
+        payload.update(extra)
+        if args.json:
+            json.dump(payload, sys.stdout, indent=2, ensure_ascii=False)
+            sys.stdout.write("\n")
+        return code
+
+    auth_hit = next(f for f in findings if f.kind == "auth")
+    config_hits = [f for f in findings if f.kind == "config" and f.present and f.removable]
+    catalog_hit = next(f for f in findings if f.kind == "catalog")
+
+    if catalog_hit.present and not args.json:
+        note("the models.dev catalog is global reference data regenerated "
+             "automatically; it is not provider state and is left untouched.")
+
+    todo = []
+    if auth_hit.present and auth_hit.removable and not args.keep_auth:
+        todo.append(f"delete credential from {auth_hit.path}")
+    for f in config_hits:
+        todo.append(f"remove {f.detail} from {f.path}")
+    payload["plan"] = todo
+
+    # -- nothing to do ----------------------------------------------------
+    if not todo:
+        if not args.json:
+            print(f"{green('nothing to remove:')} '{provider}' has no credentials and "
+                  f"no config entries.")
+        return finish(0, "clean")
+
+    if args.list:
+        return finish(0, "listed")
+
+    if not args.json:
+        print(bold("plan"))
+        for item in todo:
+            print(f"  {red('-')} {item}")
+        print()
+
+    if args.dry_run:
+        if not args.json:
+            print(f"{yellow('dry run:')} nothing was written.")
+        return finish(0, "dry-run")
+
+    if not args.yes and _tty():
+        try:
+            reply = input(f"proceed? [{bold('y')}/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return finish(1, "aborted")
+        if reply not in ("y", "yes"):
+            if not args.json:
+                print(f"{yellow('aborted:')} nothing was written.")
+            return finish(1, "aborted")
+
+    # -- execute ----------------------------------------------------------
+    actions = []
+    for f in config_hits:
+        new_text, hits = strip_provider(f.text, provider)
+        if not hits:
+            warn(f"{f.path}: expected entry disappeared before the write; skipped")
+            continue
+        bak, stripped = write_text(f.path, new_text)
+        actions.append({"action": "config", "path": f.path, "backup": bak, "removed": hits})
+        if not args.json:
+            print(f"  {green('updated')} {f.path} {dim('(backup: ' + os.path.basename(bak) + ')')}")
+        if stripped:
+            warn(f"{f.path}: comments could not be preserved in this edit; the "
+                 f"pre-write backup holds the original.")
+
+    if auth_hit.present and auth_hit.removable and not args.keep_auth:
+        auth_edit(provider)
+        actions.append({"action": "auth", "path": auth_hit.path, "removed": [provider]})
+        if not args.json:
+            print(f"  {green('updated')} {auth_hit.path} {dim('(credential removed)')}")
+
+    if not args.json:
+        print()
+    payload["actions"] = actions
+
+    # -- verify -----------------------------------------------------------
+    if args.no_verify:
+        if not args.json:
+            print(f"{dim('verification skipped (--no-verify)')}")
+        return finish(0, "removed", verified=None)
+
+    listed, why = provider_visible(provider)
+    if listed is None:
+        warn(f"could not verify: {why}")
+        return finish(0, "removed", verified=None, reason=why)
+    if listed:
+        if not args.json:
+            print(f"{red('still listed:')} '{provider}' still appears in `opencode models` "
+                  f"after {4} checks.")
+            print(f"  The config and credentials are clean, so something else registers it -- "
+                  f"a plugin, or a built-in provider.")
+            print(f"  If it only survives in a long-running session, reload it with: "
+                  f"{cyan('opencode service restart')}")
+        return finish(2, "still-listed", verified=False)
+    if not args.json:
+        print(f"{green('verified:')} '{provider}' is gone from `opencode models`.")
+    return finish(0, "removed", verified=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,2017 @@
+#!/usr/bin/env python3
+"""
+opencode-model-caps - manage per-model context limits in opencode.
+
+Caps models into the auto-compaction window by writing
+    provider.<provider>.models.<model>.limit.context
+into the opencode config.
+
+Why this exists
+---------------
+opencode's auto-compaction trigger is:
+    trigger = limit.input ? (limit.input - reserved)
+                         : (limit.context - min(limit.output, 32000))
+and fires when tokens.total >= trigger.
+
+So limit.context is the ONLY per-model lever. "compaction.*" is global and
+has no per-model settings. See `opencode-compaction-help` for the full
+write-up.
+
+Safety invariants
+-----------------
+1. NEVER raise a limit.  new_context = min(cap, real_context).
+   Writing a cap above a model's real context converts clean auto-compaction
+   into hard provider-side context-overflow errors.
+2. Models whose real context is already below the cap are reported as
+   "untouched" and never written.
+3. Warn when trigger < LOOP_GUARD, because a trigger below the session
+   baseline causes a compaction loop on every single turn (verified: a
+   40000 context produced 16 compactions in one short session).
+4. Unknown model ids are never guessed. Existing limits are preserved.
+5. A timestamped backup is written before every mutation, and retention
+   keeps only the newest --keep-backups generations (default 3).
+
+Usage: opencode-model-caps --help
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "1.1.0"
+DOC_DATE = "2026-10-26"
+
+# Mirrors opencode's OUTPUT_TOKEN_MAX. Do not change without re-reading the
+# opencode binary: trigger = context - min(limit.output, OUTPUT_TOKEN_MAX).
+OUTPUT_TOKEN_MAX = 32000
+
+# If the resulting trigger falls below this, warn. Observed session baselines
+# on this machine range 8,111 (build/CV) to 44,266 (plan/JayaApp) tokens.
+LOOP_GUARD = 150_000
+
+DEFAULT_CAP = 350_000
+DEFAULT_CONFIG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "opencode",
+    "opencode.json",
+)
+MODELS_CACHE = os.path.join(
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+    "opencode",
+    "models.json",
+)
+# Only used when `opencode models` cannot be queried. Provider coverage is
+# otherwise derived from the harness, so adding a provider needs no code.
+FALLBACK_PROVIDERS = ("opencode-go", "zai-coding-plan", "opencode")
+
+
+# --------------------------------------------------------------------------
+# terminal helpers
+# --------------------------------------------------------------------------
+
+def _tty() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+_COLOR = _tty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _COLOR else text
+
+
+def bold(s): return c(s, "1")
+def dim(s): return c(s, "2")
+def red(s): return c(s, "31")
+def yellow(s): return c(s, "33")
+def green(s): return c(s, "32")
+def cyan(s): return c(s, "36")
+
+
+def die(msg: str, code: int = 1):
+    print(f"{red('error:')} {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg: str):
+    print(f"{yellow('warning:')} {msg}", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# config io
+# --------------------------------------------------------------------------
+
+def load_config_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        die(f"config not found: {path}\n       create it or pass --config PATH")
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas, respecting strings."""
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def load_config(path: str) -> dict:
+    text = load_config_text(path)
+    try:
+        return json.loads(strip_jsonc(text))
+    except json.JSONDecodeError as exc:
+        die(f"{path} is not valid JSON even after comment stripping: {exc}")
+
+
+def dump_config(cfg: dict) -> str:
+    return json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+
+
+# Retention applied to EVERY backup this tool writes. One timestamped file per
+# run, forever, is how two dozen of these accumulated beside one config file --
+# and none of them were cleaned again. KEEP_BACKUPS is raised by an explicit
+# --keep-backups before any write happens.
+KEEP_BACKUPS = 3
+
+
+def set_keep_backups(n: int) -> None:
+    global KEEP_BACKUPS
+    KEEP_BACKUPS = n
+
+
+def _bak_files(path: str) -> list[str]:
+    """Every `<path>.bak-*` sibling of `path`, oldest first (mtime, then name)."""
+    d, base = os.path.split(path)
+    prefix = base + ".bak-"
+    if not os.path.isdir(d):
+        return []
+    names = [n for n in os.listdir(d) if n.startswith(prefix)]
+    abs_names = [os.path.join(d, n) for n in names]
+    if not abs_names:
+        return []
+    abs_names.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    return abs_names
+
+
+def prune_backups(path: str, keep: int | None = None) -> list[str]:
+    """Keep the newest `keep` backup generations of `path`, delete the rest.
+
+    Retention of the backups matters as much as making them: an unbounded
+    `.bak-*` trail around `opencode.json` is precisely the pile of stale
+    state that made the old model names impossible to chase down. A `keep`
+    of None means the running retention level (KEEP_BACKUPS).
+    """
+    keep = KEEP_BACKUPS if keep is None else keep
+    if keep < 0:
+        return []
+    files = _bak_files(path)
+    victims = files[:-keep] if keep else files
+    removed = []
+    for v in victims:
+        try:
+            os.remove(v)
+            removed.append(v)
+        except OSError as exc:
+            warn(f"could not remove stale backup {v}: {exc}")
+    return removed
+
+
+def prune_bak_dir(directory: str, keep: int | None = None) -> dict[str, list[str]]:
+    """Directory-wide backup retention, grouped by source file.
+
+    Collapses the stray generations for opencode.json, cli.json, tui.json, ...
+    in one pass. A `file.bak-*` only qualifies when its source file still
+    lives beside it: generations of a renamed or deleted file are left alone,
+    since the state they back up is no longer defined.
+    """
+    keep = KEEP_BACKUPS if keep is None else keep
+    if keep < 0 or not os.path.isdir(directory):
+        return {}
+    groups: dict[str, list[str]] = {}
+    for name in os.listdir(directory):
+        p = os.path.join(directory, name)
+        if ".bak-" not in name or not os.path.isfile(p):
+            continue
+        base = name.split(".bak-", 1)[0]
+        groups.setdefault(base, []).append(p)
+    out: dict[str, list[str]] = {}
+    for base, files in sorted(groups.items()):
+        source = os.path.join(directory, base)
+        if not os.path.exists(source):
+            continue
+        files.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+        victims = files[:-keep] if keep else files
+        for v in victims:
+            try:
+                os.remove(v)
+                out.setdefault(base, []).append(v)
+            except OSError as exc:
+                warn(f"could not remove stale backup {v}: {exc}")
+    return out
+
+
+def backup(path: str) -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = f"{path}.bak-{stamp}"
+    n = 0
+    while os.path.exists(dest):
+        n += 1
+        dest = f"{path}.bak-{stamp}.{n}"
+    shutil.copy2(path, dest)
+    return dest
+
+
+def has_comments(text: str) -> bool:
+    stripped = strip_jsonc(text)
+    return stripped != text
+
+
+def write_config(path: str, cfg: dict, do_backup: bool = True) -> str | None:
+    original = ""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                original = fh.read()
+        except OSError:
+            pass
+    had_comments = has_comments(original)
+    bak = backup(path) if do_backup else None
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(dump_config(cfg))
+    os.replace(tmp, path)
+    if had_comments:
+        warn("comments were stripped: this tool rewrites the file as strict "
+             "JSON (formatting is also normalised). The pre-write backup "
+             "holds the original.")
+    prune_backups(path, keep=KEEP_BACKUPS)
+    return bak
+
+
+# --------------------------------------------------------------------------
+# catalog
+# --------------------------------------------------------------------------
+
+def load_catalog() -> dict:
+    try:
+        with open(MODELS_CACHE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        die(
+            f"models cache not found: {MODELS_CACHE}\n"
+            "       start opencode once so it refreshes from models.dev"
+        )
+
+
+# --------------------------------------------------------------------------
+# limit resolution
+# --------------------------------------------------------------------------
+
+# OpenCode's documented assumption for a model it has no catalog entry for:
+# "For a model that is not already in the catalog, OpenCode assumes: ... a
+# 200,000-token context limit and 32,000-token output limit. These are fallback
+# assumptions, not detected capabilities."
+#
+# That is why this value must never be treated as a real limit: capping such a
+# model at 350k would write a limit 1.75x what the provider is ASSUMED to
+# accept, manufacturing the context overflow this tool exists to prevent.
+FALLBACK_ASSUMPTION = {"context": 200_000, "output": 32_000}
+
+SRC_CATALOG = "catalog"
+SRC_CROSS = "cross"
+SRC_HARNESS = "harness"
+SRC_FALLBACK = "fallback"
+SRC_NONE = "none"
+
+SRC_SHORT = {
+    SRC_CATALOG: "cat",
+    SRC_CROSS: "xprov",
+    SRC_HARNESS: "harn",
+    SRC_FALLBACK: "FALLBK",
+    SRC_NONE: "-",
+}
+
+
+def load_harness() -> dict:
+    """What the running service resolved, from one `/api/model` read.
+
+    Returns {"limits": {(pid, mid): {...}}, "records": {(pid, mid): record}}.
+    The *limits* feed Resolver. The *records* feed the artifact detection in
+    plan_unserved(): registry rows come from two places - the provider's own
+    feed (rich identity), and models that exist ONLY because a config entry
+    declares them. Verified by experiment: defining
+    `provider.opencode-go.models.zzz-probe-artifact` in the config put
+    `name: 'zzz-probe-artifact', family: None, released: False, cost: []`
+    into the registry for a model no provider serves - and that is exactly
+    the "lowercase slug" row a stale limit entry leaves in the browser.
+    """
+    try:
+        proc = subprocess.run(
+            ["opencode", "api", "get", "/api/model"],
+            capture_output=True, text=True, timeout=180,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        warn(f"could not read the model registry ({exc}); harness limits "
+             "and artifact detection skipped")
+        return {}
+    if proc.returncode != 0:
+        warn("`opencode api get /api/model` failed; harness limits and "
+             "artifact detection skipped")
+        return {}
+    try:
+        raw = json.loads(strip_jsonc(proc.stdout))
+    except json.JSONDecodeError:
+        warn("could not parse `opencode api get /api/model`; harness limits "
+             "and artifact detection skipped")
+        return {}
+    items = raw if isinstance(raw, list) else (raw.get("data") or [])
+    out: dict = {"limits": {}, "records": {}}
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        pid, mid = m.get("providerID"), m.get("id")
+        if not pid or not mid:
+            continue
+        out["records"][(pid, mid)] = m
+        lim = m.get("limit") or {}
+        if lim.get("context") and lim.get("output"):
+            out["limits"][(pid, mid)] = {
+                "context": int(lim["context"]),
+                "output": int(lim["output"]),
+            }
+    return out
+
+
+def load_harness_limits() -> dict:
+    """Limits the running service actually resolved, keyed by (provider, model).
+
+    The service sees models models.dev has not published yet, so this closes
+    most of the gap that made a model show `?`. It is NOT proof of a real
+    capability -- see FALLBACK_ASSUMPTION -- which Resolver.explain() handles.
+    """
+    return load_harness().get("limits", {})
+
+
+class Resolver:
+    """What is a model's real context limit, and how far can that be trusted?
+
+    opencode has no native global cap, so this tool writes one limit per model
+    and has to know the real limit before writing -- a cap above what the
+    provider accepts turns into a hard context-overflow error. Sources, most to
+    least trustworthy:
+
+      catalog   models.dev has this exact provider/model         trusted
+      cross     models.dev has the model under another provider  trusted
+      harness   service reports a limit, models.dev has none     unverified
+      fallback  service reports exactly its 200k/32k placeholder  NOT a limit
+      none      nothing anywhere                                 unknown
+    """
+
+    def __init__(self, catalog: dict, harness: dict | None = None,
+                 use_harness: bool = True):
+        self.catalog = catalog or {}
+        self._harness = harness
+        self.use_harness = use_harness
+        self._cross = None
+
+    @property
+    def harness(self) -> dict:
+        if self._harness is None and self.use_harness:
+            self._harness = load_harness_limits()
+        return self._harness or {}
+
+    def _cross_index(self) -> dict:
+        if self._cross is None:
+            idx = {}
+            for pid, body in self.catalog.items():
+                if isinstance(body, dict):
+                    for mid in (body.get("models") or {}):
+                        idx.setdefault(mid, []).append(pid)
+            self._cross = idx
+        return self._cross
+
+    @staticmethod
+    def _clean(entry):
+        lim = (entry or {}).get("limit") or {}
+        ctx, out = lim.get("context"), lim.get("output")
+        if ctx is None or out is None:
+            return None
+        return {"context": int(ctx), "output": int(out)}
+
+    def explain(self, provider: str, model: str):
+        """Return (limit | None, source, detail | None)."""
+        prov = self.catalog.get(provider) or {}
+        direct = self._clean((prov.get("models") or {}).get(model))
+        if direct:
+            return direct, SRC_CATALOG, None
+
+        others = [p for p in self._cross_index().get(model, []) if p != provider]
+        if others:
+            cross = self._clean(self.catalog[others[0]]["models"][model])
+            if cross:
+                return cross, SRC_CROSS, others[0]
+
+        h = self.harness.get((provider, model))
+        if h:
+            if h == FALLBACK_ASSUMPTION:
+                return h, SRC_FALLBACK, None
+            return h, SRC_HARNESS, None
+        return None, SRC_NONE, None
+
+    def limit(self, provider: str, model: str):
+        return self.explain(provider, model)[0]
+
+    def cappable(self, provider: str, model: str, allow_unverified: bool) -> bool:
+        """May a cap be written for this model?
+
+        Never for a fallback placeholder or an unknown: see FALLBACK_ASSUMPTION.
+        `harness` is allowed only when the caller opts in, and is always
+        reported so the user can audit what was written on a guess.
+        """
+        _, src, _ = self.explain(provider, model)
+        if src in (SRC_CATALOG, SRC_CROSS):
+            return True
+        if src == SRC_HARNESS:
+            return allow_unverified
+        return False
+
+
+def discover_providers() -> dict:
+    """Map provider -> set of model ids, from the harness itself.
+
+    A single `opencode models` call is the authoritative list of what this
+    user can actually reach, so provider coverage never needs hardcoding:
+    logging into a new provider makes it appear here automatically.
+    """
+    try:
+        proc = subprocess.run(
+            ["opencode", "models"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        warn(f"could not run `opencode models` ({exc}); "
+             f"falling back to the built-in provider list")
+        return {}
+    result = {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        prov, sep, model = line.partition("/")
+        if sep and prov and model:
+            result.setdefault(prov, set()).add(model)
+    if not result:
+        warn(f"`opencode models` returned no models; "
+             f"falling back to the built-in provider list")
+    return result
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _why_unavailable(prov: str) -> str:
+    """Ask opencode directly, so the user sees the real reason."""
+    try:
+        proc = subprocess.run(
+            ["opencode", "models", prov],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return "could not query opencode"
+    err = _ANSI.sub("", (proc.stderr or "").strip())
+    if err:
+        return err.splitlines()[-1].strip()
+    if proc.returncode != 0:
+        return f"`opencode models {prov}` exited {proc.returncode}"
+    return "no models listed by opencode (provider not loaded or not logged in)"
+
+
+def resolve_scope(only, extra) -> tuple:
+    """Decide which providers this run covers. Returns (providers, avail).
+
+    --only-provider  exclusive scope, discovery suppressed
+    --provider       additive on top of what was discovered
+    neither          pure discovery
+    """
+    avail = discover_providers()
+    discovered = list(avail.keys())
+
+    if only:
+        providers = list(dict.fromkeys(only))
+    else:
+        providers = list(dict.fromkeys(discovered + list(extra or [])))
+
+    if not providers:
+        providers = list(FALLBACK_PROVIDERS)
+        warn(f"no providers discovered; using fallback: {', '.join(providers)}")
+
+    for prov in providers:
+        # If discovery itself failed we already warned once; three identical
+        # "could not query opencode" lines add nothing.
+        if prov not in avail and avail:
+            warn(f"provider '{prov}' is not available: {_why_unavailable(prov)}")
+
+    if only and not any(p in avail for p in providers):
+        # An explicit scope that matches nothing is a typo or a logout, not
+        # an empty result worth reporting.
+        die(
+            "none of the --only-provider values are available:\n"
+            + "".join(f"       {p}\n" for p in providers)
+            + "       check the spelling, or log in via: opencode providers"
+        )
+
+    return tuple(providers), avail
+
+
+def scope_for(args) -> tuple:
+    """Scope for read-only + add paths (discovery aware)."""
+    return resolve_scope(args.only_providers, args.providers)
+
+
+# --------------------------------------------------------------------------
+# the provider block
+# --------------------------------------------------------------------------
+#
+# opencode accepts the provider map under EITHER `provider` or `providers`
+# and normalises both to `providers` in memory. A config file may even carry
+# both at once, in which case the two are merged. So a lookup that only knows
+# about one spelling silently misses half of the limits it is supposed to
+# manage, and a write that only knows about one spelling adds a second,
+# redundant block to the file.
+#
+# These helpers make the tool follow whatever the file already uses.
+
+PROVIDER_KEYS = ("provider", "providers")
+
+
+def provider_keys(cfg: dict) -> list:
+    """The provider-block spellings this config actually uses."""
+    return [k for k in PROVIDER_KEYS if isinstance(cfg.get(k), dict)]
+
+
+def primary_provider_key(cfg: dict) -> str:
+    """Where a new limit is written: the spelling the file already uses."""
+    return "providers" if "providers" in provider_keys(cfg) else "provider"
+
+
+def merged_provider_block(cfg: dict) -> dict:
+    """The provider map across every spelling, merged.
+
+    Later spellings win, and the `models` map of each provider is merged
+    rather than replaced - that is what opencode itself does with the two
+    keys.
+    """
+    out = {}
+    for key in PROVIDER_KEYS:
+        block = cfg.get(key)
+        if not isinstance(block, dict):
+            continue
+        for prov, body in block.items():
+            merged = dict(out.get(prov) or {})
+            if isinstance(body, dict):
+                models = body.get("models")
+                if isinstance(models, dict):
+                    m = dict(merged.get("models") or {})
+                    m.update(models)
+                    merged["models"] = m
+                for k, v in body.items():
+                    if k != "models":
+                        merged[k] = v
+            out[prov] = merged
+    return out
+
+
+def effective(cfg: dict, provider: str, model: str):
+    """Limit currently configured for this model, if any."""
+    for key in provider_keys(cfg):
+        try:
+            lim = cfg[key][provider]["models"][model]["limit"]
+            return {"context": lim["context"], "output": lim["output"]}
+        except (KeyError, TypeError):
+            continue
+    return None
+
+
+def trigger_of(limit: dict) -> int:
+    return int(limit["context"]) - min(int(limit["output"]), OUTPUT_TOKEN_MAX)
+
+
+def parse_ref(ref: str, providers, avail):
+    """Accept 'provider/model' or bare 'model' (resolved against providers)."""
+    if "/" in ref:
+        prov, _, model = ref.partition("/")
+        return prov, model
+    matches = [p for p in providers if ref in (avail.get(p) or set())]
+    if len(matches) == 1:
+        return matches[0], ref
+    if len(matches) > 1:
+        die(f"'{ref}' is ambiguous, qualify it: "
+            + ", ".join(f"{p}/{ref}" for p in matches))
+    return None, ref
+
+
+# --------------------------------------------------------------------------
+# view
+# --------------------------------------------------------------------------
+
+def iter_models(cfg, resolver, providers, avail):
+    rows = []
+    for prov in providers:
+        for model in sorted(avail.get(prov, ())):
+            real, src, detail = resolver.explain(prov, model)
+            eff = effective(cfg, prov, model)
+            rows.append(
+                {
+                    "provider": prov,
+                    "model": model,
+                    "real": real,
+                    "source": src,
+                    "detail": detail,
+                    "trusted": src in (SRC_CATALOG, SRC_CROSS),
+                    "cappable": resolver.cappable(prov, model, True),
+                    "eff": eff,
+                    "capped": eff is not None,
+                    "trigger": trigger_of(eff) if eff else None,
+                }
+            )
+    return rows
+
+
+def cmd_list(args):
+    catalog = load_catalog()
+    providers, avail = scope_for(args)
+    cfg = load_config(args.config)
+    resolver = Resolver(catalog, use_harness=not args.no_harness)
+    rows = iter_models(cfg, resolver, providers, avail)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    print(bold(f"cap = {args.cap:,}    "
+               f"trigger = context - min(output, {OUTPUT_TOKEN_MAX})"))
+    print()
+    hdr = (f"{'PROVIDER':17s} {'MODEL':30s} {'REAL':>10s} {'SRC':>6s} "
+           f"{'EFFECTIVE':>11s} {'TRIGGER':>10s}  STATE")
+    print(dim(hdr))
+    print(dim("-" * len(hdr)))
+    degenerate = []
+    unverifiable = []
+    for r in rows:
+        src = r["source"]
+        realc = f"{r['real']['context']:,}" if r["real"] else "?"
+        if src == SRC_FALLBACK:
+            # A placeholder is not a limit. Show it, but never let it read as
+            # "this model is safely under the cap".
+            realc = dim(realc)
+        if r["eff"]:
+            effc, trg = f"{r['eff']['context']:,}", f"{r['trigger']:,}"
+            state = green("capped")
+        else:
+            trg = f"{trigger_of(r['real']):,}" if r["real"] and src != SRC_FALLBACK else "?"
+            effc, state = f"{realc}", dim("default")
+        if src == SRC_FALLBACK:
+            state += yellow("  [limit is opencode's placeholder, not measured]")
+            unverifiable.append((r, "reports exactly opencode's 200k/32k fallback"))
+        elif src == SRC_NONE:
+            state += yellow("  [no limit known anywhere]")
+            unverifiable.append((r, "not in models.dev and not reported by the harness"))
+        elif src == SRC_CROSS:
+            state += dim(f"  [real limit from '{r['detail']}']")
+        elif src == SRC_HARNESS:
+            state += dim("  [harness-reported, unverified]")
+        if r["real"] and src not in (SRC_FALLBACK,) and r["real"]["context"] < args.cap:
+            state += dim("  (already below cap)")
+        if r["real"] and trigger_of(r["real"]) <= 0 and src != SRC_FALLBACK:
+            # No cap value can rescue these: context <= min(output, 32000),
+            # so the trigger is zero and compaction fires on every turn.
+            state += red("  [!] no usable context")
+            degenerate.append(f"{r['provider']}/{r['model']}")
+        # Pad before colouring: ANSI bytes would otherwise inflate the width
+        # and shove the column out of alignment.
+        srcc = dim(SRC_SHORT[src].rjust(6))
+        print(f"{r['provider']:17s} {r['model']:30s} {realc:>10s} "
+              f"{srcc} {effc:>11s} {trg:>10s}  {state}")
+    uncovered = [
+        r for r in rows
+        if r["real"] and r["source"] != SRC_FALLBACK
+        and r["real"]["context"] >= args.cap and not r["eff"]
+    ]
+    if uncovered:
+        print()
+        print(yellow(
+            f"{len(uncovered)} model(s) at or above the cap are NOT capped "
+            f"(they still trigger on their full context)"
+        ))
+        needs_flag = any(r["source"] == SRC_HARNESS for r in uncovered)
+        if needs_flag:
+            print(dim(f"  close the gap:  opencode-model-caps sync --allow-unverified"))
+            print(dim("                (their limit is service-reported; models.dev "
+                     "has not published it)"))
+        else:
+            print(dim(f"  close the gap:  opencode-model-caps sync"))
+    if unverifiable:
+        print()
+        print(bold("deliberately NOT capped - real limit is not verifiable:"))
+        for r, why in unverifiable:
+            print(f"   {r['provider']}/{r['model']:28s} {dim(why)}")
+        print(dim("   Capping these would write a limit above what the provider is"))
+        print(dim("   known to accept, which is the overflow this tool prevents."))
+    if degenerate:
+        print()
+        print(red(f"{len(degenerate)} model(s) have a trigger of 0 or less "
+                  f"(unusable in the agent loop):"))
+        for ref in degenerate:
+            print(dim(f"  {ref}"))
+    print()
+    print(dim("SRC: cat=models.dev  xprov=models.dev under another provider  "
+              "harn=service-reported  FALLBK=placeholder  -=unknown"))
+
+
+def cmd_show(args):
+    cfg = load_config(args.config)
+    block = merged_provider_block(cfg)
+    if args.json:
+        print(json.dumps(block, indent=2))
+        return
+    if not block:
+        print(dim("(no 'provider' block in config)"))
+        return
+    total = 0
+    for prov, body in sorted(block.items()):
+        models = (body or {}).get("models") or {}
+        if not models:
+            continue
+        print(bold(prov))
+        for model, spec in sorted(models.items()):
+            lim = (spec or {}).get("limit") or {}
+            ctx, out = lim.get("context"), lim.get("output")
+            if ctx is None or out is None:
+                print(f"   {model:30s} {dim('(no limit)')}")
+                continue
+            total += 1
+            trg = trigger_of({"context": ctx, "output": out})
+            flag = red("  LOOP RISK") if trg < LOOP_GUARD else ""
+            print(f"   {model:30s} context={ctx:>9,}  trigger={trg:>9,}{flag}")
+    if not total:
+        print(dim("(no model limits managed)"))
+    else:
+        print()
+        print(dim(f"{total} managed limit(s) in {args.config}"))
+
+
+# --------------------------------------------------------------------------
+# mutation planning
+# --------------------------------------------------------------------------
+
+def plan_add(refs, resolver, cfg, providers, avail, cap):
+    """Return (adds, skipped, unknown) without touching the config."""
+    adds, skipped, unknown = [], [], []
+    for ref in refs:
+        prov, model = parse_ref(ref, providers, avail)
+        if prov is None:
+            unknown.append((ref, None))
+            continue
+        if avail and prov in avail and model not in avail[prov]:
+            unknown.append((f"{prov}/{model}", f"not in `opencode models {prov}`"))
+            continue
+        real, src, detail = resolver.explain(prov, model)
+        cur = effective(cfg, prov, model)
+        if not resolver.cappable(prov, model, allow_unverified=True):
+            # No trustworthy real limit: never guess one. See FALLBACK_ASSUMPTION.
+            if cur:
+                adds.append(
+                    {
+                        "provider": prov, "model": model, "action": "keep",
+                        "limit": cur,
+                        "note": "real limit unverifiable, existing limit preserved",
+                    }
+                )
+            elif src == SRC_FALLBACK:
+                unknown.append((f"{prov}/{model}",
+                                "reports only opencode's 200k/32k placeholder - "
+                                "not a measured limit, refusing to cap"))
+            elif src == SRC_NONE:
+                unknown.append((f"{prov}/{model}", "no limit known anywhere"))
+            else:
+                unknown.append((f"{prov}/{model}", "real limit unverifiable"))
+            continue
+        if real["context"] < cap:
+            skipped.append((prov, model, real["context"]))
+            continue
+        if cur and cur["context"] == cap and cur["output"] == real["output"]:
+            continue  # already exactly what we want
+        adds.append(
+            {
+                "provider": prov, "model": model, "action": "add",
+                "limit": {"context": cap, "output": real["output"]},
+                "was": cur, "real": real["context"], "source": src,
+            }
+        )
+    return adds, skipped, unknown
+
+
+def plan_remove(refs, cfg, providers, avail):
+    removes, unknown = [], []
+    for ref in refs:
+        prov, model = parse_ref(ref, providers, avail)
+        if prov is None:
+            unknown.append((ref, None))
+            continue
+        cur = effective(cfg, prov, model)
+        if not cur:
+            unknown.append((f"{prov}/{model}", "no managed limit"))
+            continue
+        removes.append({"provider": prov, "model": model, "limit": cur})
+    return removes, unknown
+
+
+def plan_retune(cfg, resolver, new_cap):
+    """Recompute every managed limit against a new cap value."""
+    out = []
+    prov_block = merged_provider_block(cfg)
+    for prov, body in sorted(prov_block.items()):
+        for model, spec in sorted(((body or {}).get("models") or {}).items()):
+            cur = (spec or {}).get("limit") or {}
+            ctx, outv = cur.get("context"), cur.get("output")
+            if ctx is None or outv is None:
+                continue
+            real, src, _ = resolver.explain(prov, model)
+            if not resolver.cappable(prov, model, allow_unverified=True):
+                out.append(
+                    {"provider": prov, "model": model, "action": "keep",
+                     "limit": {"context": ctx, "output": outv},
+                     "note": "real limit unverifiable, left at current value"}
+                )
+                continue
+            target = min(new_cap, real["context"])
+            if real["context"] < new_cap:
+                out.append(
+                    {"provider": prov, "model": model, "action": "skipped",
+                     "limit": {"context": ctx, "output": outv},
+                     "note": f"real context {real['context']:,} is below cap, untouched"}
+                )
+                continue
+            if target == ctx:
+                continue
+            out.append(
+                {"provider": prov, "model": model, "action": "retune",
+                 "limit": {"context": target, "output": outv},
+                 "was": {"context": ctx, "output": outv}, "real": real["context"]}
+            )
+    return out
+
+
+def apply_plan(cfg, adds):
+    for item in adds:
+        if item["action"] == "skipped":
+            continue
+        prov = cfg.setdefault(primary_provider_key(cfg), {})
+        pbody = prov.setdefault(item["provider"], {})
+        models = pbody.setdefault("models", {})
+        models.setdefault(item["model"], {})["limit"] = dict(item["limit"])
+
+
+def strip_model(cfg, provider: str, model: str) -> bool:
+    """Remove one managed limit from every spelling of the provider block."""
+    removed = False
+    for key in provider_keys(cfg):
+        try:
+            models = cfg[key][provider]["models"]
+        except (KeyError, TypeError):
+            continue
+        if model not in models:
+            continue
+        del models[model]
+        if not models:
+            cfg[key][provider].pop("models", None)
+        removed = True
+    return removed
+
+
+def prune_empty(cfg):
+    for key in provider_keys(cfg):
+        prov = cfg.get(key)
+        if not isinstance(prov, dict):
+            continue
+        for pname in list(prov):
+            if isinstance(prov[pname], dict) and not prov[pname]:
+                del prov[pname]
+        if not prov:
+            cfg.pop(key, None)
+
+
+# --------------------------------------------------------------------------
+# reporting
+# --------------------------------------------------------------------------
+
+def report(adds, skipped, unknown, cap):
+    changed = [a for a in adds if a.get("action") != "skipped"]
+    if skipped:
+        print(bold("skipped (real context already below cap, untouched):"))
+        for prov, model, ctx in skipped:
+            print(f"   {prov}/{model:28s} real={ctx:,}  -> left at its own limit")
+        print()
+    if unknown:
+        print(bold("unknown / not resolvable:"))
+        for ref, why in unknown:
+            print(f"   {ref:34s} {dim(why or 'provider not found')}")
+        print()
+    if not changed:
+        print(green("no changes needed - config already matches"))
+        return
+    print(bold(f"changes ({len(changed)}):"))
+    for a in changed:
+        lim = a["limit"]
+        trg = trigger_of(lim)
+        was = a.get("was")
+        wastxt = f"{was['context']:,}" if was else dim("uncapped")
+        print(f"   {a['provider']}/{a['model']}")
+        print(f"      context  {wastxt}  ->  {lim['context']:,}")
+        print(f"      trigger  {'':>7}  ->  {trg:,}")
+        if a.get("note"):
+            print(dim(f"      {a['note']}"))
+        if trg < LOOP_GUARD:
+            print(red(f"      LOOP RISK: trigger {trg:,} is below the {LOOP_GUARD:,} guard."))
+            print(red("      A trigger near/below the session baseline compacts every turn."))
+    print()
+
+
+def report_unverifiable(unverifiable):
+    """Models deliberately left uncapped because their real limit is not knowable.
+
+    Previously these were a bare `continue`, so `cap-all` gave no sign that it
+    had passed over them.
+    """
+    if not unverifiable:
+        return
+    print(bold(f"not capped - no trustworthy real limit ({len(unverifiable)}):"))
+    for prov, model, src in unverifiable:
+        why = {
+            SRC_FALLBACK: "reports only opencode's 200k/32k placeholder",
+            SRC_NONE: "not in models.dev and not reported by the harness",
+            SRC_HARNESS: "limit is service-reported only (use --allow-unverified)",
+        }.get(src, src)
+        print(f"   {prov}/{model:28s} {dim(why)}")
+    n = len(unverifiable)
+    print(dim(f"   Capping {'this' if n == 1 else 'these'} would write a limit above "
+              f"what the provider is known"))
+    print(dim(f"   to accept - the context overflow this tool exists to prevent."))
+    print(dim(f"   {'It keeps' if n == 1 else 'They keep'} opencode's own default until "
+              f"{'its' if n == 1 else 'their'} real limit is known."))
+    print()
+
+
+# --------------------------------------------------------------------------
+# interactive
+# --------------------------------------------------------------------------
+
+def parse_selection(spec: str, n: int) -> list[int]:
+    picked = set()
+    for chunk in spec.replace(" ", "").split(","):
+        if not chunk:
+            continue
+        if "-" in chunk:
+            a, _, b = chunk.partition("-")
+            try:
+                lo, hi = int(a), int(b)
+            except ValueError:
+                continue
+            if hi < lo:
+                lo, hi = hi, lo
+            picked.update(range(lo, hi + 1))
+        else:
+            try:
+                picked.add(int(chunk))
+            except ValueError:
+                continue
+    return sorted(i for i in picked if 1 <= i <= n)
+
+
+def interactive_pick(rows, cap):
+    if not _tty():
+        die("add -i needs a TTY. Use the argument form:\n"
+            f"       opencode-model-caps add <provider/model>...\n"
+            f"       opencode-model-caps list        # to see candidates")
+    # The displayed numbering and the selection index MUST derive from the
+    # same ordering, or a number picks the wrong model.
+    ordered = sorted(rows, key=lambda r: (r["provider"], r["model"]))
+    print(bold(f"select models to cap at {cap:,}  (numbers, ranges ok: 1,3,5-7)"))
+    print(dim("models already below the cap are marked and will be skipped"))
+    print()
+    idx = 0
+    for prov in sorted({r["provider"] for r in ordered}):
+        print(bold(cyan(prov)))
+        for r in [x for x in ordered if x["provider"] == prov]:
+            idx += 1
+            realc = f"{r['real']['context']:,}" if r["real"] else "?"
+            note = ""
+            if r["eff"]:
+                note = green(" [capped]")
+            elif r["real"] and r["real"]["context"] < cap:
+                note = dim(" [below cap, will skip]")
+            print(f"  {idx:3d}. {r['model']:30s} {realc:>10s}{note}")
+        print()
+    try:
+        raw = input(f"models to cap [{idx} shown, blank = cancel]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return []
+    if not raw:
+        return []
+    chosen = parse_selection(raw, idx)
+    return [(ordered[i - 1]["provider"], ordered[i - 1]["model"]) for i in chosen]
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def finish(args, cfg, adds, skipped, unknown, dry_run):
+    report(adds, skipped, unknown, args.cap)
+    if dry_run:
+        print(dim("dry-run: nothing written"))
+        return
+    bak = write_config(args.config, cfg)
+    if bak:
+        print(dim(f"backup: {bak}"))
+    verify(args)
+    print()
+    print(bold(green("done")) + dim("  -  restart opencode for the change to take effect"))
+
+
+def verify(args):
+    """Confirm the live harness resolved what we wrote."""
+    try:
+        env = dict(os.environ)
+        # Verify the file we actually wrote, not whatever is live.
+        env["OPENCODE_CONFIG"] = os.path.abspath(args.config)
+        proc = subprocess.run(
+            ["opencode", "debug", "config"],
+            capture_output=True, text=True, timeout=180, cwd="/tmp", env=env,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        warn(f"could not run `opencode debug config` to verify: {exc}")
+        return
+    if proc.returncode != 0:
+        warn("`opencode debug config` failed; inspect manually:\n"
+             "       opencode debug config")
+        return
+    try:
+        resolved = json.loads(strip_jsonc(proc.stdout))
+    except json.JSONDecodeError as exc:
+        warn(f"could not parse resolved config: {exc}")
+        return
+    # V2 returns a list of {type, path, info} documents; V1 returned the
+    # config object directly. Accept both, and both provider key spellings,
+    # since V2 normalises `provider` to `providers` in memory.
+    docs = resolved if isinstance(resolved, list) else [resolved]
+    bad = []
+    seen = 0
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        info = doc.get("info") if isinstance(doc.get("info"), dict) else doc
+        block = info.get("providers")
+        if not isinstance(block, dict):
+            block = info.get("provider")
+        if not isinstance(block, dict):
+            continue
+        for prov, body in block.items():
+            for model, spec in ((body or {}).get("models") or {}).items():
+                lim = (spec or {}).get("limit")
+                if not lim or "context" not in lim or "output" not in lim:
+                    bad.append(f"{prov}/{model} (limit did not resolve)")
+                else:
+                    seen += 1
+    if bad:
+        for b in bad:
+            warn(f"unresolved: {b}")
+    elif seen:
+        note = ""
+        if os.path.abspath(args.config) != os.path.abspath(DEFAULT_CONFIG):
+            note = dim("  (against the config the harness loaded, not "
+                       "--config: V2 ignores OPENCODE_CONFIG)")
+        print(green("verified") + dim(
+            f"  -  opencode debug config resolved {seen} limit(s)") + note)
+    else:
+        warn("no limits found in the resolved config; nothing to verify")
+
+
+def cmd_add(args):
+    catalog = load_catalog()
+    providers, avail = scope_for(args)
+    cfg = load_config(args.config)
+    resolver = Resolver(catalog, use_harness=not args.no_harness)
+    refs = list(args.models)
+    if args.interactive:
+        rows = iter_models(cfg, resolver, providers, avail)
+        for ref in interactive_pick(rows, args.cap):
+            refs.append(f"{ref[0]}/{ref[1]}")
+        if not refs:
+            print(dim("nothing selected"))
+            return
+    if not refs:
+        die("nothing to add. Give provider/model ids, or use -i.")
+    adds, skipped, unknown = plan_add(refs, resolver, cfg, providers, avail, args.cap)
+    apply_plan(cfg, adds)
+    finish(args, cfg, adds, skipped, unknown, args.dry_run)
+
+
+def cmd_remove(args):
+    cfg = load_config(args.config)
+    if args.all:
+        removes = []
+        for prov, body in merged_provider_block(cfg).items():
+            for model in list(((body or {}).get("models") or {})):
+                cur = effective(cfg, prov, model)
+                if cur:
+                    removes.append({"provider": prov, "model": model, "limit": cur})
+                    strip_model(cfg, prov, model)
+        if not removes:
+            print(dim("nothing managed in config"))
+            return
+        prune_empty(cfg)
+        print(bold(f"removing {len(removes)} managed limit(s):"))
+        for r in removes:
+            print(f"   {r['provider']}/{r['model']:28s} context={r['limit']['context']:,}")
+        print()
+        if args.dry_run:
+            print(dim("dry-run: nothing written"))
+            return
+        bak = write_config(args.config, cfg)
+        if bak:
+            print(dim(f"backup: {bak}"))
+        print(bold(green("done")) + dim("  -  restart opencode to apply"))
+        return
+    if not args.models:
+        die("nothing to remove. Give provider/model ids, or use --all.")
+    # Discovery only matters here, for bare-id resolution. `remove --all`
+    # deliberately works off the config so it keeps working for a provider
+    # that is no longer logged in.
+    providers, avail = scope_for(args)
+    removes, unknown = plan_remove(args.models, cfg, providers, avail)
+    for r in removes:
+        strip_model(cfg, r["provider"], r["model"])
+    prune_empty(cfg)
+    print(bold(f"removing {len(removes)} limit(s):"))
+    for r in removes:
+        print(f"   {r['provider']}/{r['model']:28s} context={r['limit']['context']:,}")
+    if unknown:
+        print(bold("skipped (nothing managed):"))
+        for ref, why in unknown:
+            print(f"   {ref:34s} {dim(why or 'provider not found')}")
+    print()
+    if not removes:
+        print(dim("no changes"))
+        return
+    if args.dry_run:
+        print(dim("dry-run: nothing written"))
+        return
+    bak = write_config(args.config, cfg)
+    if bak:
+        print(dim(f"backup: {bak}"))
+    print(bold(green("done")) + dim("  -  restart opencode to apply"))
+
+
+def cmd_cap(args):
+    catalog = load_catalog()
+    cfg = load_config(args.config)
+    resolver = Resolver(catalog, use_harness=not args.no_harness)
+    plan = plan_retune(cfg, resolver, args.set)
+    apply_plan(cfg, plan)
+    finish(args, cfg, plan, [], [], args.dry_run)
+
+
+def plan_cap_all(resolver, cfg, providers, avail, cap, force,
+                 allow_unverified=False):
+    """Make `cap` the effective default for every discovered model.
+
+    Models whose real context is below the cap are left alone so their own
+    limits survive - they are already stricter than the global default.
+    Models already managed at a different value are treated as deliberate
+    per-model overrides and preserved, unless --force.
+
+    Models with no trustworthy real limit are returned in `unverifiable`
+    rather than skipped silently: capping one would write a limit above what
+    the provider is known to accept.
+    """
+    adds, skipped, atcap, overrides, unverifiable = [], [], [], [], []
+    for prov in providers:
+        for model in sorted(avail.get(prov) or ()):
+            real, src, _ = resolver.explain(prov, model)
+            if not resolver.cappable(prov, model, allow_unverified):
+                unverifiable.append((prov, model, src))
+                continue
+            cur = effective(cfg, prov, model)
+            if real["context"] < cap:
+                skipped.append((prov, model, real["context"]))
+                continue
+            target = min(cap, real["context"])
+            if cur and cur["context"] == target and cur["output"] == real["output"]:
+                atcap.append((prov, model))
+                continue
+            if cur and not force:
+                overrides.append((prov, model, cur["context"]))
+                continue
+            adds.append(
+                {
+                    "provider": prov, "model": model, "action": "add",
+                    "limit": {"context": target, "output": real["output"]},
+                    "was": cur, "real": real["context"], "source": src,
+                }
+            )
+    return adds, skipped, atcap, overrides, unverifiable
+
+
+def cmd_cap_all(args):
+    catalog = load_catalog()
+    providers, avail = scope_for(args)
+    cfg = load_config(args.config)
+    resolver = Resolver(catalog, use_harness=not args.no_harness)
+    adds, skipped, atcap, overrides, unverifiable = plan_cap_all(
+        resolver, cfg, providers, avail, args.cap, args.force,
+        allow_unverified=args.allow_unverified,
+    )
+    if skipped:
+        print(bold("skipped - already stricter than the cap, "
+                   "falling back to their real limits:"))
+        for prov, model, ctx in skipped:
+            print(f"   {prov}/{model:28s} real={ctx:>9,}")
+        print()
+    if overrides:
+        print(bold(f"explicit per-model overrides left in place ({len(overrides)}):"))
+        for prov, model, ctx in overrides:
+            line = f"   {prov}/{model:28s} pinned at {ctx:,}"
+            if ctx > args.cap:
+                line += red("   <- above cap")
+            print(line)
+        print(dim("   use --force to clamp these to the cap as well, or"))
+        print(dim(f"   `remove {overrides[0][0]}/{overrides[0][1]}` to unpin one"))
+        print()
+    report_unverifiable(unverifiable)
+    if not adds:
+        print(green("coverage already complete - nothing to add"))
+        return
+    print(bold(f"adding {len(adds)} limit(s) at cap {args.cap:,}:"))
+    by_prov = {}
+    for a in adds:
+        by_prov.setdefault(a["provider"], []).append(a)
+    for prov in sorted(by_prov):
+        print(f"   {bold(prov)} ({len(by_prov[prov])})")
+        for a in sorted(by_prov[prov], key=lambda x: x["model"]):
+            trg = trigger_of(a["limit"])
+            print(f"      {a['model']:30s} {dim('->')} {a['limit']['context']:>7,}"
+                  f"  trigger {trg:>7,}")
+            if trg < LOOP_GUARD:
+                print(red(f"        LOOP RISK: trigger {trg:,}"))
+    print()
+    if args.dry_run:
+        print(dim("dry-run: nothing written"))
+        return
+    apply_plan(cfg, adds)
+    bak = write_config(args.config, cfg)
+    if bak:
+        print(dim(f"backup: {bak}"))
+    verify(args)
+    print()
+    print(bold(green("done")) + dim("  -  restart opencode for the change to take effect"))
+
+
+def served_by_provider(record: dict | None) -> bool | None:
+    """Is this registry row a real model the provider serves? Three-way answer.
+
+      True   - provider-served: rich identity (family, release date, cost) or
+               a display name different from the raw id
+      False  - the injection signature: `name` copied verbatim from the raw
+               id with no family, no release date, no cost. A config-declared
+               model the provider does not serve gets exactly this blank
+               mirror, and it is the only way the browser shows a lowercase
+               slug.
+      None   - no record at all: unknown, so never drop on this alone.
+    """
+    if record is None:
+        return None
+    ident = (record.get("modelID") or record.get("id") or "").strip()
+    name = (record.get("name") or "").strip()
+    rich = bool(
+        record.get("family")
+        or (record.get("time") or {}).get("released")
+        or record.get("cost")
+    )
+    if rich or (name and name != ident):
+        return True
+    return False
+
+
+def plan_unserved(cfg: dict, records: dict) -> list[dict]:
+    """Model entries this config declares for models NO provider serves.
+
+    Writing `provider.<id>.models.<model>` does not merely set a limit -- it
+    *declares* the model to the harness registry. When the provider later
+    retires or renames that model, the entry survives, the registry keeps
+    auto-generating a blank record for it, and the browser shows the id as a
+    lowercase slug forever. The `limit` under each of these was written by
+    this very tool in an earlier pass, so the artifacts keep coming back
+    unless `clean`/`sync` removes them.
+    """
+    drops = []
+    for prov, body in sorted(merged_provider_block(cfg).items()):
+        for mid, spec in sorted(((body or {}).get("models") or {}).items()):
+            if served_by_provider(records.get((prov, mid))) is False:
+                drops.append({"provider": prov, "model": mid,
+                              "spec": spec or {}})
+    return drops
+
+
+def report_unserved(drops: list[dict]) -> None:
+    """Report entries being dropped because no provider serves their model."""
+    if not drops:
+        return
+    n = len(drops)
+    print(bold(f"dropping {n} stale model entr{'y' if n == 1 else 'ies'} - "
+               "the provider no longer serves these models:"))
+    for d in drops:
+        lim = (d["spec"] or {}).get("limit") or {}
+        ctx = f"was limit {lim['context']:,}" if lim.get("context") else ""
+        extra = sorted(k for k in d["spec"] if k != "limit")
+        note = ""
+        if extra:
+            note = yellow(f"  [{'+'.join(extra)} here is preserved in the "
+                          "backup only]")
+        print(f"   {d['provider']}/{d['model']:30s} {dim(ctx)}{note}")
+    print(dim("   these rows are what appear in the browser as lowercase ids."))
+    print(dim("   Dropping the entry removes the artifact; there is nothing "
+              "to re-add."))
+    print()
+
+
+def plan_prune(cfg, avail):
+    """Managed limits whose model the harness no longer lists under that provider.
+
+    Only providers that are currently discovered are considered. A provider
+    that is merely logged out has *every* model look dead, and pruning those
+    would silently throw away a working configuration.
+    """
+    dead = []
+    for prov, body in sorted(merged_provider_block(cfg).items()):
+        if prov not in avail:
+            continue
+        for model in sorted((body or {}).get("models") or {}):
+            if model not in avail[prov]:
+                dead.append({"provider": prov, "model": model,
+                             "limit": effective(cfg, prov, model)})
+    return dead
+
+
+def cmd_sync(args):
+    """One idempotent pass: cap newcomers, drop the departed and the unserved."""
+    catalog = load_catalog()
+    providers, avail = scope_for(args)
+    cfg = load_config(args.config)
+    records: dict = {}
+    if args.no_harness:
+        resolver = Resolver(catalog, use_harness=False)
+    else:
+        harness = load_harness()
+        records = harness.get("records") or {}
+        resolver = Resolver(catalog, harness=harness.get("limits", {}),
+                            use_harness=True)
+    adds, skipped, atcap, overrides, unverifiable = plan_cap_all(
+        resolver, cfg, providers, avail, args.cap, args.force,
+        allow_unverified=args.allow_unverified,
+    )
+    dead = plan_prune(cfg, avail)
+    drops = [] if args.no_harness or args.no_drop_unserved \
+        else plan_unserved(cfg, records)
+
+    for group, title in (
+        (dead, f"dropping {len(dead)} limit(s) for models no longer listed:"),
+        (drops, None),
+    ):
+        if not group:
+            continue
+        if title:
+            print(bold(title))
+            for d in group:
+                ctx = (f"context={d['limit']['context']:,}"
+                       if d["limit"] else "no limit")
+                print(f"   {d['provider']}/{d['model']:28s} {dim(ctx)}")
+            print()
+        else:
+            report_unserved(group)
+    if adds:
+        print(bold(f"capping {len(adds)} newcomer(s) at {args.cap:,}:"))
+        for a in sorted(adds, key=lambda x: (x["provider"], x["model"])):
+            flag = yellow("  [harness-reported]") if a.get("source") == SRC_HARNESS else ""
+            print(f"   {a['provider']}/{a['model']:28s} "
+                  f"{dim('->')} {a['limit']['context']:>7,}  "
+                  f"trigger {trigger_of(a['limit']):>7,}{flag}")
+        print()
+    if overrides:
+        print(bold(f"explicit overrides left alone ({len(overrides)}):"))
+        for prov, model, ctx in overrides:
+            print(f"   {prov}/{model:28s} pinned at {ctx:,}")
+        print()
+    report_unverifiable(unverifiable)
+
+    if not adds and not dead and not drops:
+        print(green("in sync - nothing to add and nothing to drop"))
+        return
+    if skipped or atcap:
+        print(dim(f"unchanged: {len(skipped)} below cap, {len(atcap)} already at cap"))
+        print()
+
+    if args.dry_run:
+        print(dim("dry-run: nothing written"))
+        return
+
+    if not args.yes and _tty():
+        n_drop = len(dead) + len(drops)
+        try:
+            reply = input(f"apply {len(adds)} cap(s) and drop {n_drop} "
+                          f"entr{'y' if n_drop == 1 else 'ies'}? "
+                          f"[{bold('y')}/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if reply not in ("y", "yes"):
+            print(dim("aborted: nothing written"))
+            return
+
+    for d in dead:
+        strip_model(cfg, d["provider"], d["model"])
+    for d in drops:
+        strip_model(cfg, d["provider"], d["model"])
+    if dead or drops:
+        prune_empty(cfg)
+    apply_plan(cfg, adds)
+    bak = write_config(args.config, cfg)
+    if bak:
+        print(dim(f"backup: {bak}"))
+    verify(args)
+    print()
+    print(bold(green("done")) + dim("  -  restart opencode for the change to take effect"))
+
+
+def verify_drop(args, drops: list[dict]) -> None:
+    """After the write, the registry must no longer list what we dropped.
+
+    This is the guard against a detection mistake: if a dropped model is
+    STILL in the registry, it was provider-served after all, and the newest
+    .bak beside the config restores it.
+    """
+    if not drops:
+        return
+    registry = load_harness().get("records") or {}
+    still = sorted(f"{p}/{m}" for p, m in
+                   {(d["provider"], d["model"]) for d in drops}
+                   if (p, m) in registry)
+    if still:
+        for ref in still:
+            warn(f"still in the registry after the edit: {ref} - restore the "
+                 "newest .bak beside the config if it turns out to be live")
+        return
+    n = len(drops)
+    print(green(f"verified  -  the registry no longer lists the {n} dropped "
+                f"model entr{'y' if n == 1 else 'ies'}"))
+
+
+def cmd_clean(args):
+    """The janitor. `sync` keeps the caps in shape; `clean` removes what the
+    cap entries themselves leave behind: config model entries for models the
+    provider no longer serves (the lowercase-slug rows in the browser) and
+    the pile of `.bak-*` generations beside the config files."""
+    applied: list[dict] = []
+    if not args.bak_only:
+        if args.no_harness:
+            die("clean has to read the model registry to tell stale from "
+                "live; drop --no-harness (or use --bak-only)")
+        cfg = load_config(args.config)
+        records = load_harness().get("records") or {}
+        if not records:
+            die("the model registry came back empty - service starting or "
+                "unavailable. Dropping entries now could delete a working "
+                "configuration, so nothing was touched.")
+        drops = plan_unserved(cfg, records)
+        if not drops:
+            print(green("no stale model entries - every entry in "
+                        f"{os.path.basename(args.config)} is "
+                        "provider-served"))
+        elif args.dry_run:
+            report_unserved(drops)
+            print(dim("dry-run: nothing written"))
+        else:
+            report_unserved(drops)
+            if not args.yes:
+                if not _tty():
+                    die("clean wants to write but got no TTY; pass -y or "
+                        "confirm interactively")
+                try:
+                    reply = input(f"drop {len(drops)} stale model "
+                                  f"entr{'y' if len(drops) == 1 else 'ies'}?"
+                                  f" [{bold('y')}/N] ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return
+                if reply not in ("y", "yes"):
+                    print(dim("aborted: nothing written"))
+            else:
+                for d in drops:
+                    strip_model(cfg, d["provider"], d["model"])
+                prune_empty(cfg)
+                bak = write_config(args.config, cfg)
+                if bak:
+                    print(dim(f"backup: {bak}"))
+                applied = drops
+
+    if applied:
+        verify_drop(args, applied)
+    if not args.dry_run:
+        directory = os.path.dirname(os.path.abspath(args.config))
+        swept = prune_bak_dir(directory, keep=args.keep_backups)
+        if swept:
+            total = sum(len(v) for v in swept.values())
+            print(bold(f"backup retention (keep {args.keep_backups}): "
+                       f"removed {total} stale generation(s)"))
+            for base, files in sorted(swept.items()):
+                print(f"   {os.path.basename(base)}: "
+                      + ", ".join(os.path.basename(f) for f in files))
+        else:
+            print(dim(f"backup retention (keep {args.keep_backups}): nothing "
+                      "to remove"))
+
+
+def cmd_diff(args):
+    catalog = load_catalog()
+    providers, avail = scope_for(args)
+    cfg = load_config(args.config)
+    resolver = Resolver(catalog, use_harness=not args.no_harness)
+    refs = list(args.models) or [
+        f"{p}/{m}" for p in providers for m in sorted(avail.get(p) or ())
+    ]
+    adds, skipped, unknown = plan_add(refs, resolver, cfg, providers, avail, args.cap)
+    report(adds, skipped, unknown, args.cap)
+    changed = [a for a in adds if a.get("action") != "skipped"]
+    print(dim(f"diff: {len(changed)} model(s) would change"))
+    return 1 if changed else 0
+
+
+# --------------------------------------------------------------------------
+# cli
+# --------------------------------------------------------------------------
+
+def selftest() -> int:
+    """Lock down the resolution rules -- especially the never-cap-a-placeholder one."""
+    failures = []
+
+    def check(name, cond, detail=""):
+        if cond:
+            print(f"  {green('ok  ')} {name}")
+        else:
+            failures.append(name)
+            print(f"  {red('FAIL')} {name}{'  ' + detail if detail else ''}")
+
+    catalog = {
+        "opencode": {"models": {"known-free": {"limit": {"context": 262144,
+                                                         "output": 131072}}}},
+        "other": {"models": {"shared": {"limit": {"context": 1048576,
+                                                  "output": 65536}}}},
+    }
+    harness = {
+        ("prov", "only-harness"): {"context": 1000000, "output": 65536},
+        ("prov", "placeholder"): dict(FALLBACK_ASSUMPTION),
+    }
+    r = Resolver(catalog, harness=harness)
+
+    lim, src, det = r.explain("opencode", "known-free")
+    check("direct catalog hit -> catalog", src == SRC_CATALOG and lim["context"] == 262144)
+
+    lim, src, det = r.explain("prov", "shared")
+    check("model catalogued under another provider -> cross",
+          src == SRC_CROSS and det == "other" and lim["context"] == 1048576)
+
+    lim, src, det = r.explain("prov", "only-harness")
+    check("service-only, not the placeholder -> harness", src == SRC_HARNESS)
+    check("  ...cappable only when explicitly allowed",
+          r.cappable("prov", "only-harness", False) is False
+          and r.cappable("prov", "only-harness", True) is True)
+
+    lim, src, det = r.explain("prov", "placeholder")
+    check("exactly opencode's 200k/32k -> fallback", src == SRC_FALLBACK)
+    check("  ...never cappable, even when unverified is allowed",
+          r.cappable("prov", "placeholder", True) is False)
+
+    lim, src, det = r.explain("prov", "nowhere")
+    check("absent everywhere -> none", src == SRC_NONE and lim is None)
+    check("  ...never cappable", r.cappable("prov", "nowhere", True) is False)
+
+    # The property the whole design exists for: cap-all must never write a cap
+    # above what a placeholder claims to allow.
+    avail = {"prov": {"placeholder", "only-harness", "nowhere"}}
+    cfg = {}
+    for allow in (False, True):
+        adds, _s, _a, _o, unver = plan_cap_all(
+            r, cfg, ["prov"], avail, 350_000, False, allow_unverified=allow)
+        ctxs = {a["model"]: a["limit"]["context"] for a in adds}
+        check(f"cap-all never caps the placeholder (allow_unverified={allow})",
+              "placeholder" not in ctxs, f"got {ctxs}")
+        check(f"  ...and lists it as unverifiable (allow_unverified={allow})",
+              any(u[1] == "placeholder" and u[2] == SRC_FALLBACK for u in unver))
+
+    # Prune must ignore a provider that is simply logged out.
+    cfg2 = {"provider": {"gone": {"models": {"m": {"limit": {"context": 1,
+                                                             "output": 1}}}},
+                         "live": {"models": {"dead": {"limit": {"context": 1,
+                                                                "output": 1}}}}}}
+    dead = plan_prune(cfg2, {"live": {"other"}})
+    check("prune drops a model the live provider no longer lists",
+          [(d["provider"], d["model"]) for d in dead] == [("live", "dead")])
+    check("prune leaves a logged-out provider untouched",
+          not any(d["provider"] == "gone" for d in dead))
+
+    # ------------------------------------------------------------------
+    # the provider block spelling. opencode accepts `provider` and
+    # `providers` and merges them, so the tool has to handle both -- and
+    # it has to write into the one the file already uses, not add a
+    # second, redundant block.
+    # ------------------------------------------------------------------
+    both = {"provider": {"a": {"models": {"m1": {"limit": {"context": 10,
+                                                            "output": 1}}}}},
+            "providers": {"b": {"models": {"m2": {"limit": {"context": 20,
+                                                              "output": 2}}}}}}
+    check("both spellings are found",
+          set(merged_provider_block(both)) == {"a", "b"})
+    check("a limit under 'providers' is visible to effective()",
+          effective({"providers": {"p": {"models": {"m": {"limit": {"context": 5,
+                                                                    "output": 1}}}}}},
+                    "p", "m")["context"] == 5)
+    check("a limit under 'provider' is visible to effective()",
+          effective({"provider": {"p": {"models": {"m": {"limit": {"context": 5,
+                                                                   "output": 1}}}}}},
+                    "p", "m")["context"] == 5)
+    check("a new limit goes under the spelling the file already uses",
+          primary_provider_key({"providers": {}}) == "providers"
+          and primary_provider_key({"provider": {}}) == "provider"
+          and primary_provider_key({}) == "provider")
+    check("a file with both spellings is not given a third one",
+          primary_provider_key(both) == "providers")
+    strip_model(both, "a", "m1")
+    strip_model(both, "b", "m2")
+    check("strip_model clears both spellings",
+          not merged_provider_block(both).get("a", {}).get("models")
+          and not merged_provider_block(both).get("b", {}).get("models"))
+    dupe = {"provider": {"p": {"models": {"m": {"limit": {"context": 1,
+                                                          "output": 1}}}}},
+            "providers": {"p": {"models": {"m": {"limit": {"context": 2,
+                                                            "output": 1}}}}}}
+    strip_model(dupe, "p", "m")
+    check("a model present in both spellings is cleared from both",
+          not dupe["provider"]["p"].get("models")
+          and not dupe["providers"]["p"].get("models"))
+
+    # ------------------------------------------------------------------
+    # artifact detection - the rule that removes the browser's lowercase
+    # slugs. Shape verified against the live registry (2026-10-26).
+    # ------------------------------------------------------------------
+    blank = {"modelID": "x", "name": "x"}  # the injection signature
+    rich = {"modelID": "y", "name": "Y", "family": "f",
+            "time": {"released": 1775000000000},
+            "cost": [{"input": 0, "output": 0}]}
+    released_only = {"modelID": "z", "name": "z", "time": {"released": 1}}
+    named_only = {"modelID": "w", "name": "Proper Name"}
+    check("injection signature (name==id, no identity) -> not served",
+          served_by_provider(blank) is False)
+    check("rich identity -> served", served_by_provider(rich) is True)
+    check("release date alone is enough (feed rows may lack a family)",
+          served_by_provider(released_only) is True)
+    check("a display name different from the id is enough",
+          served_by_provider(named_only) is True)
+    check("absent record -> unknown; never dropped on this alone",
+          served_by_provider(None) is None)
+
+    cfgx = {"provider": {"p": {"models": {
+        "bare": {"limit": {"context": 99, "output": 9}},
+        "live": {"limit": {"context": 99, "output": 9}},
+    }}}}
+    recs = {("p", "bare"): blank, ("p", "live"): rich}
+    drops = plan_unserved(cfgx, recs)
+    check("only the injection signature is flagged for removal",
+          [(d["provider"], d["model"]) for d in drops] == [("p", "bare")])
+
+    # ------------------------------------------------------------------
+    # backup retention - the other half of the cleanup
+    # ------------------------------------------------------------------
+    workdir = tempfile.mkdtemp(prefix="caps-selftest-")
+    try:
+        target = os.path.join(workdir, "opencode.json")
+        for ts, tag in ((1717010100, "a"), (1717010200, "b"),
+                        (1717010300, "c"), (1717010400, "d")):
+            p = f"{target}.bak-{ts}"
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(tag)
+            os.utime(p, (ts, ts))
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("live")
+        removed = prune_backups(target, keep=2)
+        left = [os.path.basename(x) for x in _bak_files(target)]
+        check("retention keeps the newest N generations",
+              len(removed) == 2 and left == ["opencode.json.bak-1717010300",
+                                             "opencode.json.bak-1717010400"])
+        check("retention removes the oldest first",
+              all("17170101" in r or "17170102" in r for r in removed))
+        orphan = os.path.join(workdir, "orphan.bak-deadbeef")
+        with open(orphan, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        swept = prune_bak_dir(workdir, keep=1)
+        check("directory sweep only touches sources that still exist",
+              os.path.exists(orphan) and "opencode.json" in swept)
+        check("directory sweep honoured keep",
+              len(_bak_files(target)) == 1)
+        keep0 = prune_backups(target, keep=0)
+        check("keep=0 purges every generation",
+              len(keep0) == 1 and _bak_files(target) == [])
+        check("a negative keep is a no-op", prune_backups(target, keep=-1) == [])
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print()
+    if failures:
+        print(f"{red(str(len(failures)) + ' failure(s)')}: " + ", ".join(failures))
+        return 1
+    print(f"{green('all self-tests passed')}")
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="opencode-model-caps",
+        description="Manage per-model context limits (auto-compaction window) in opencode.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""\
+examples:
+  opencode-model-caps list                       show every model and its current state
+  opencode-model-caps add opencode/space-bunny-free
+  opencode-model-caps add -i                     interactive multi-select picker
+  opencode-model-caps add glm-5.3 --dry-run      never raise a limit, just show
+  opencode-model-caps remove zai-coding-plan/glm-4.7
+  opencode-model-caps remove --all                strip every managed limit
+  opencode-model-caps cap --set 500000           retune all capped models
+  opencode-model-caps cap-all                    apply the cap to EVERY model
+  opencode-model-caps cap-all --force            also clamp explicit overrides
+  opencode-model-caps sync                       cap newcomers + drop departed
+  opencode-model-caps sync --dry-run             show the churn plan, write nothing
+  opencode-model-caps clean                      drop browser artifacts + prune old .baks
+  opencode-model-caps clean --dry-run            show the artifact plan, write nothing
+  opencode-model-caps clean --bak-only           just apply backup retention
+  opencode-model-caps show                       what the config manages right now
+  opencode-model-caps list --only-provider zai-coding-plan
+
+global default (use `sync`):
+  opencode has no native global context cap, so this writes a limit for every
+  discovered model whose real context reaches the cap. Models already below
+  the cap keep their own limits. Models already pinned at another value are
+  preserved as explicit per-model overrides; --force clamps those too.
+  `sync` is the command to run as models come and go: it caps newcomers,
+  removes limits for models the provider no longer lists, and tells you which
+  models it refused to cap and why.
+  To let a model fall back to its real limit again: remove <provider/model>.
+
+  A model whose only known "limit" is opencode's own 200k/32k placeholder for
+  uncatalogued models is never capped: capping it would write a limit above
+  what the provider is assumed to accept. Use --allow-unverified to also cap
+  models the service reports but models.dev has not published yet.
+
+the browser artifact problem (use `clean`):
+  A `provider.<id>.models.<model>` limit entry does not merely set a number -
+  opencode DECLARES that model. When the provider later retires or renames
+  it, the entry survives and the model shows in the browser forever as a raw
+  lowercase id (blank auto-generated record, no display name). Every limit
+  write creates one, so `sync` and `clean` both drop them, and the write
+  path verifies the registry no longer lists them afterwards.
+
+backup retention (--keep-backups N, default 3):
+  Every mutation makes a timestamped `<file>.bak-YYYYMMDD-HHMMSS`. Without
+  retention these pile up by the dozen. After every write this tool keeps the
+  newest N generations of the file; `clean` applies the same retention across
+  the whole config directory (to every file whose source still exists there).
+
+providers:
+  Covered automatically. The scope is discovered from `opencode models`, so a
+  provider you log into is covered with no code change. Add a new one with
+  "opencode providers" (or your provider's auth flow) and it just appears.
+    --provider P        ADD a provider to the discovered scope (rarely needed)
+    --only-provider P   use ONLY P, repeatable; suppresses discovery
+
+how the trigger works:
+  trigger = limit.context - min(limit.output, {OUTPUT_TOKEN_MAX})
+  compaction fires when tokens.total >= trigger
+
+full background: opencode-compaction-help
+""",
+    )
+    add_common_args(p, suppress=False)
+
+    sub = p.add_subparsers(dest="cmd", required=False)
+
+    sp = sub.add_parser("list", help="show all models, limits and cap state")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("show", help="show limits currently managed in config")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("add", help="cap one or more models")
+    sp.add_argument("models", nargs="*", help="provider/model, or bare model id")
+    sp.add_argument("-i", "--interactive", action="store_true",
+                    help="pick models from a numbered list")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_add)
+
+    sp = sub.add_parser("remove", help="stop managing one or more models")
+    sp.add_argument("models", nargs="*")
+    sp.add_argument("--all", action="store_true", help="remove every managed limit")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_remove)
+
+    sp = sub.add_parser("cap", help="change the cap value across managed models")
+    sp.add_argument("--set", type=int, required=True, dest="set",
+                    help="new cap in tokens")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_cap)
+
+    sp = sub.add_parser(
+        "cap-all",
+        help="apply the cap to every discovered model (global default)",
+        description="Write a limit for every discovered model whose real "
+                    "context reaches the cap, so the cap acts as a global "
+                    "default. Models already below the cap keep their own "
+                    "limits. Models already pinned at a different value are "
+                    "kept as explicit overrides unless --force is given.",
+    )
+    sp.add_argument("--force", action="store_true",
+                    help="also clamp models already pinned at another value")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_cap_all)
+
+    sp = sub.add_parser(
+        "sync",
+        help="one idempotent pass: cap newcomers, drop departed models",
+        description="Bring the managed set in line with what the harness "
+                    "actually offers: cap models whose real context reaches the "
+                    "cap, remove limits for models the provider no longer lists, "
+                    "leave explicit per-model overrides alone, and report every "
+                    "model it refused to cap because the real limit is not "
+                    "knowable. Safe to run repeatedly.",
+    )
+    sp.add_argument("--force", action="store_true",
+                    help="also clamp models already pinned at another value")
+    sp.add_argument("-y", "--yes", action="store_true",
+                    help="do not ask before writing")
+    sp.add_argument("--no-prune", action="store_true",
+                    help="do not remove limits for models that disappeared")
+    sp.add_argument("--no-drop-unserved", action="store_true",
+                    help="do not remove config model entries whose model no "
+                         "provider serves (the lowercase-slug browser "
+                         "artifacts)")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_sync)
+
+    sp = sub.add_parser(
+        "clean",
+        help="remove the artifacts old limit entries leave behind",
+        description="Two janitorial passes in one command. (1) Drop config "
+                    "model entries whose harness record carries no identity "
+                    "- name copied verbatim from the id, no family, no "
+                    "release date, no cost. Those are models the provider no "
+                    "longer serves that opencode still declares because a "
+                    "limit entry references them; they appear in the model "
+                    "browser as lowercase slugs. (2) Apply backup retention "
+                    "across the config directory, deleting stale .bak-* "
+                    "generations of every file that still exists there.",
+    )
+    sp.add_argument("--bak-only", action="store_true",
+                    help="only prune backup generations; skip the registry "
+                         "read and the model entries entirely")
+    sp.add_argument("-y", "--yes", action="store_true",
+                    help="do not ask before writing")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_clean)
+
+    sp = sub.add_parser("diff", help="show what `add` would change; writes nothing")
+    sp.add_argument("models", nargs="*",
+                    help="optional subset; defaults to every available model")
+    add_common_args(sp, suppress=True)
+    sp.set_defaults(func=cmd_diff)
+    return p
+
+
+def add_common_args(p, suppress: bool):
+    """Global options, accepted both before AND after the subcommand.
+
+    Subparser copies default to SUPPRESS so that omitting a flag after the
+    subcommand does not clobber a value given before it.
+    """
+    d = (lambda v: argparse.SUPPRESS) if suppress else (lambda v: v)
+    p.add_argument("--cap", type=int, default=d(DEFAULT_CAP),
+                   help=f"context cap in tokens (default: {DEFAULT_CAP})")
+    p.add_argument("--config", default=d(DEFAULT_CONFIG),
+                   help=f"config path (default: {DEFAULT_CONFIG})")
+    p.add_argument("--provider", dest="providers", action="append",
+                   default=d(None),
+                   help="ADDITIONAL provider to cover, repeatable. The scope "
+                        "is auto-discovered from `opencode models`, so this "
+                        "is rarely needed.")
+    p.add_argument("--only-provider", dest="only_providers", action="append",
+                   default=d(None), metavar="P",
+                   help="use ONLY these providers (repeatable); suppresses "
+                        "auto-discovery")
+    p.add_argument("--dry-run", action="store_true", default=d(False),
+                   help="show changes, write nothing")
+    p.add_argument("--no-harness", action="store_true", default=d(False),
+                   help="do not consult the running service for limits; use the "
+                        "models.dev catalog only")
+    p.add_argument("--allow-unverified", action="store_true", default=d(False),
+                   help="also cap models whose limit the service reports but "
+                        "models.dev has not published (still never caps a "
+                        "model whose only 'limit' is opencode's placeholder)")
+    p.add_argument("--json", action="store_true", default=d(False),
+                   help="machine-readable output (list/show)")
+    p.add_argument("--keep-backups", type=int, default=d(3), metavar="N",
+                   help="after every write, keep only the N newest backup "
+                        f"generations of the file (default: 3). `clean` "
+                        "applies this across the whole config directory; "
+                        "0 purges every generation.")
+    p.add_argument("--version", action="version",
+                   version=f"opencode-model-caps {VERSION} (doc {DOC_DATE})")
+    p.add_argument("--selftest", action="store_true",
+                   help="run this tool's regression tests and exit")
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if getattr(args, "selftest", False):
+        return selftest()
+    if not getattr(args, "cmd", None):
+        build_parser().error("a subcommand is required (or use --selftest)")
+    if (getattr(args, "keep_backups", None) or 0) < 0:
+        build_parser().error("--keep-backups must be 0 or more")
+    set_keep_backups(args.keep_backups or 0)
+    if args.cap <= 0:
+        die("--cap must be positive")
+    if args.cap <= OUTPUT_TOKEN_MAX:
+        die(
+            f"--cap {args.cap:,} leaves no room: the trigger would be "
+            f"{args.cap - OUTPUT_TOKEN_MAX:,} or less. Compaction would fire on "
+            "every turn (verified compaction loop)."
+        )
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

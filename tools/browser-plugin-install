@@ -1,0 +1,151 @@
+#!/bin/bash
+# Install the browser plugin for OpenCode: @vymalo/opencode-browser.
+#
+# The plugin hosts a localhost WebSocket bridge (default 127.0.0.1:4517) that the
+# companion Chrome/Firefox extension dials. It supplies 34 browser_* tools
+# (page / control / debug / interactive groups) over the @browsermcp/mcp driver.
+#
+# Replaces the previous opencode-browser (michaljach) setup, which used a
+# separate MCP stdio server instead of a bridge. The michaljach MCP entry is
+# removed so exactly one browser tool set exists.
+#
+# Idempotent: safe to re-run. The config is backed up before any edit, and
+# unrelated keys (providers, agents, permissions, ...) are preserved.
+#
+# The plugin entry is written under the `plugin` key, which opencode still
+# reads but marks deprecated; it is normalised into `plugins` in memory as
+# {"package": ..., "options": ...}. Any earlier browser MCP server is removed
+# in BOTH spellings, so exactly one browser tool set exists.
+#
+# After running this, RESTART OpenCode — the bridge only opens at startup. The
+# token is printed by the startup log and is also readable at any time with:
+#   browser-plugin-token
+
+set -euo pipefail
+
+CONFIG="$HOME/.config/opencode/opencode.json"
+PLUGIN="@vymalo/opencode-browser"
+PORT=4517
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "error: jq is required (apt install jq)" >&2
+  exit 1
+fi
+
+# Guard: a sibling opencode.jsonc makes opencode.json a no-op.
+#
+# At the GLOBAL config dir (~/.config/opencode), opencode resolves a single
+# config. If both opencode.json and opencode.jsonc are present they are NOT
+# merged for the same key — the .jsonc wins and the .json's value is dropped
+# (verified: `plugin` from the .json disappears; keys the .jsonc omits, such
+# as `mcp`, still survive). Editing the .json then succeeds and has no effect,
+# which looks exactly like a plugin that refuses to load.
+#
+# Project-level .opencode/ dirs DO concatenate, so this only guards the global.
+CONFIG_DIR="$(dirname "$CONFIG")"
+JSONC="$CONFIG_DIR/opencode.jsonc"
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [ -f "$JSONC" ] && [ "$FORCE" -eq 0 ]; then
+  cat >&2 <<EOF
+error: $JSONC exists, so opencode will ignore the 'plugin' key in
+       $CONFIG — the .jsonc takes precedence for any key both files define.
+       Installing into the .json would report success and do nothing.
+
+  fix: merge the two into one file, e.g.
+
+    jq -s '.[0] * .[1] | .plugin = ((.[0].plugin // []) + (.[1].plugin // []))' \\
+       $CONFIG $JSONC > merged.json && mv merged.json $CONFIG
+    mv $JSONC $JSONC.bak
+
+  then re-run this script. Override with --force to write anyway.
+EOF
+  exit 1
+fi
+
+if [ ! -f "$CONFIG" ]; then
+  mkdir -p "$CONFIG_DIR"
+  echo '{}' > "$CONFIG"
+  echo "created $CONFIG"
+fi
+
+# Ensure .plugin is an array, drop any previous browser plugin, then append
+# ours. Matches plugins by identity, so other plugins survive. Kept in a filter
+# file: the equivalent inline program does not parse in jq 1.6.
+JQ_FILTER="$(mktemp)"
+TMP="$(mktemp)"
+trap 'rm -f "$TMP" "$JQ_FILTER"' EXIT
+
+cat > "$JQ_FILTER" <<'JQEOF'
+($plugin) as $p | ($port) as $pt
+| (if (.plugin | type) == "array" then .plugin else [] end) as $existing
+| .plugin = (
+    [ $existing[]
+      | select(
+          (if type == "string" then . else (.[0] // "") end) as $n
+          | ($n != $p and $n != "opencode-browser" and $n != "@browsermcp/mcp")
+        )
+    ] + [ [ $p, { "port": $pt } ] ]
+  )
+| del(.mcp.browsermcp)
+| del(.mcp.servers.browsermcp)
+| if ((.mcp.servers // {}) | length) == 0 then del(.mcp.servers) else . end
+| if ((.mcp // {}) | length) == 0 then del(.mcp) else . end
+JQEOF
+
+jq -r --arg plugin "$PLUGIN" --argjson port "$PORT" -f "$JQ_FILTER" "$CONFIG" > "$TMP"
+
+# Only touch the config — and only then keep a backup — if the result actually
+# differs. The script is idempotent, so a re-run on an already-correct config
+# must not leave another dated .bak behind.
+if cmp -s "$TMP" "$CONFIG"; then
+  echo "already installed: $PLUGIN (bridge port $PORT) — config unchanged"
+  rm -f "$TMP" "$JQ_FILTER"
+  trap - EXIT
+  if [ -f "$HOME/.local/state/opencode-browser/bridge.json" ]; then
+    echo
+    browser-plugin-token
+  else
+    echo
+    echo "still required: restart opencode to open the bridge, then read the token:"
+    echo "  browser-plugin-token"
+  fi
+  exit 0
+fi
+
+BACKUP="$CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
+cp "$CONFIG" "$BACKUP"
+echo "backed up config -> $BACKUP"
+
+mv "$TMP" "$CONFIG"
+trap - EXIT
+
+echo "installed $PLUGIN (bridge port $PORT)"
+echo
+echo "config now reads:"
+jq '{plugin, mcp: (.mcp // "none")}' "$CONFIG"
+
+if [ -f "$HOME/.local/state/opencode-browser/bridge.json" ]; then
+  echo
+  echo "a bridge token already exists (it is reused):"
+  browser-plugin-token
+else
+  cat <<'EOF'
+
+next steps
+  1. restart opencode — the bridge only opens at startup
+  2. read the token:   browser-plugin-token
+  3. in the extension's Connection tab, enter
+       bridge URL:  ws://127.0.0.1:4517
+       token:      (as printed)
+     then Save & reconnect
+  4. smoke-test with one read-only page before touching production
+EOF
+fi

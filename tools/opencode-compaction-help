@@ -1,0 +1,679 @@
+#!/usr/bin/env bash
+# opencode-compaction-help
+# Reference for opencode context/compaction tuning.
+#
+# The findings were reverse-engineered from the opencode binary and verified
+# empirically. The numbers quoted for baselines are from the machine this was
+# written on - they show the shape of the spread, not your numbers. Measure
+# your own (section 7 has the commands).
+#
+# Sections 0-1 track the CURRENT tooling and machine state; later sections
+# keep the original reverse-engineering notes.
+#
+# Usage: opencode-compaction-help          (print everything)
+#        opencode-compaction-help --undo   (undo instructions only)
+
+set -uo pipefail
+
+CONFIG="${OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}"
+
+if [[ "${1:-}" == "--undo" ]]; then
+cat <<'EOF'
+================================================================================
+HOW TO UNDO THE 350K MODEL CAP CHANGES
+================================================================================
+
+WHAT WAS CHANGED
+
+  File: ~/.config/opencode/opencode.json
+
+  1. Added a "provider" block overriding limit.context for 43 model entries
+     - every discovered model whose real context is >= 350000:
+         limit.context = 350000   (was 1000000-1050000, the models.dev default)
+         limit.output  = restated unchanged to satisfy the schema
+     14 models whose real context is already below 350000 were left untouched
+     because their own limits are already stricter.
+
+  2. Added a top-level "compaction" block:
+         compaction.auto                  = true
+         compaction.preserve_recent_tokens = 20000
+
+  All of the above is managed by opencode-model-caps (see section 0).
+  The simplest revert is therefore:
+
+      opencode-model-caps remove --all
+
+  which strips every managed model limit and leaves compaction and your
+  plugins untouched.
+
+OPTION A - revert one file (recommended)
+  Backups exist, newest last:
+      ls -t ~/.config/opencode/opencode.json.bak-* | head -5
+      cp "$(ls -t ~/.config/opencode/opencode.json.bak-* | head -1)" \
+         ~/.config/opencode/opencode.json
+  Then RESTART opencode (config is read once at startup, never hot-reloaded).
+
+OPTION B - surgical revert (keep the file otherwise intact)
+  Delete the two blocks named above from ~/.config/opencode/opencode.json.
+  A JSONC file tolerates comments, so you can mark them with //.
+
+OPTION C - reset to the provider's real limits
+      "provider": {
+        "opencode-go":     { "models": {
+          "glm-5.3":       { "limit": { "context": 1000000, "output": 131072 } },
+          "glm-5.3-flash": { "limit": { "context": 1000000, "output": 131072 } } } },
+        "zai-coding-plan": { "models": {
+          "glm-5.3":       { "limit": { "context": 1000000, "output": 131072 } },
+          "glm-5.3-flash": { "limit": { "context": 1000000, "output": 131072 } } } }
+      }
+
+  Or remove the "provider" block entirely - models.json already declares
+  context=1000000 for both models, so deleting the override restores the
+  real limits with zero further effort.
+
+VERIFY A REVERT TOOK EFFECT
+      opencode debug config | grep -A4 glm-5.3-flash
+  # expect context: 1000000 (or the "provider" key to be absent entirely)
+
+NOTE: reverting compaction.preserve_recent_tokens restores opencode's default of
+      min(15000, 25% of trigger) = 15000 tokens.
+================================================================================
+EOF
+exit 0
+fi
+
+# Header uses an UNQUOTED heredoc so $USER / $CONFIG / the version expand.
+# Keep it to these few lines only.
+cat <<EOF
+================================================================================
+opencode CONTEXT & COMPACTION - PRACTICAL GUIDE
+Machine: $USER   opencode: $(opencode --version 2>/dev/null || echo unknown)
+Config:  $CONFIG
+Doc version: 2026-12-09 (verified against opencode 2.4.3)
+================================================================================
+
+EOF
+
+# The ENTIRE body uses a QUOTED heredoc. Nothing in it is meant to expand,
+# and this deliberately makes backticks, \$VAR and $(...) inert -- an unquoted
+# heredoc once silently executed \`opencode models\` and spliced 49 model rows
+# into this text. Anything that must expand at runtime is done by the reader's
+# own shell when they run a snippet.
+cat <<'BODY_EOF'
+--------------------------------------------------------------------------------
+0. TOOLING: opencode-model-caps and opencode-provider-del
+--------------------------------------------------------------------------------
+
+  Two CLIs in ~/.local/bin manage the config's "provider" block for you. Use
+  these rather than hand-editing, unless you want full control.
+
+      opencode-model-caps list      show every model, real vs effective limit,
+                                    trigger, limit provenance (SRC), and state
+      opencode-model-caps show      what the config manages right now
+      opencode-model-caps add <provider/model>...
+      opencode-model-caps add -i    interactive numbered picker, ranges ok
+                                    ("2,18,19-22"), grouped by provider
+      opencode-model-caps remove <provider/model>...
+      opencode-model-caps remove --all          strip every managed limit
+      opencode-model-caps cap --set 500000      retune all capped models
+      opencode-model-caps cap-all               apply the cap to EVERY model
+      opencode-model-caps cap-all --force       also clamp explicit overrides
+      opencode-model-caps sync       THE maintenance pass (see below)
+      opencode-model-caps clean      remove browser artifacts + stale .bak files
+      opencode-model-caps diff       what "add" would change; writes nothing
+
+  THE MAINTENANCE COMMAND: sync
+      opencode has NO native global context cap (Config has no limit key), so
+      the global default is materialised as one limit entry per model. `sync`
+      is the single idempotent pass that keeps that set in shape:
+        - caps newcomers at the cap (with --allow-unverified it also caps
+          service-reported limits that models.dev has not published yet)
+        - drops limits for models the provider no longer lists
+        - drops config model entries whose model NO provider serves
+          (the lowercase-slug browser artifacts - see below, important)
+        - preserves models already below the cap, and explicit per-model
+          overrides (unless --force)
+        - reports every model it refused to cap and why
+      Safe to run repeatedly; preview with --dry-run.
+
+  THE BROWSER ARTIFACT RULE (why `clean` exists)
+      A provider.<id>.models.<model> limit entry does not merely set a number:
+      opencode DECLARES that model to the registry. When the provider later
+      retires or renames it, the entry survives and the model shows in the
+      browser forever as a raw lowercase id ("exo-free", "space-bunny-free")
+      with no display name - a blank auto-generated registry record. Every
+      limit retrieval writes one, so `sync` and `clean` drop them and
+      `verify` afterwards that the registry no longer lists them.
+      The detection rule: a registry record with `name` copied verbatim from
+      the id and no family / release date / cost is an artifact.
+
+  THE JANITOR: clean [--bak-only] [--keep-backups N]
+      clean                  drop artifact entries + prune stale .bak files
+      clean --bak-only       only prune backup generations (no registry read)
+      --keep-backups N       retention applied after EVERY write, too
+      Every mutation writes a timestamped <file>.bak-YYYYMMDD-HHMMSS. Without
+      retention those pile up by the dozen; keep the newest N (default 3).
+      `clean` applies retention across the whole config directory, to every
+      file whose source still exists there.
+
+  REMOVING A WHOLE PROVIDER (credential + config + every project config):
+      opencode-provider-del <provider>            normal flow
+      opencode-provider-del <provider> -n         preview the plan
+      opencode-provider-del <provider> -l         report where it lives only
+      --keep-auth / --keep-config : partial removal for debugging
+      NOTE: if a provider still lists models after a clean removal, it is
+      materialised from the models.dev catalog and must be added to
+      "disabled_providers" in the config - that is what happens with a plan
+      provider whose models stay in the catalog even though the credential
+      is gone (auth + config clean, but the models keep appearing until
+      disabled_providers is set).
+      It writes timestamped backups and prunes them (keep 3, --keep-backups N).
+
+  Global flags work BEFORE or AFTER the subcommand:
+      --cap N              context cap to use (default 350000)
+      --config PATH        target a different config
+      --dry-run            show changes, write nothing
+      --no-harness         models.dev catalog only; skip the service read
+      --allow-unverified   also cap service-reported (unpublished) limits
+      --json               machine-readable (list/show)
+
+  PROVIDERS ARE AUTO-DISCOVERED - NO CODE NEEDED FOR A NEW ONE.
+      The scope comes from a single \`opencode models\` call, which is the
+      harness's own list of what you can actually reach. To add a provider,
+      just log into it in opencode; it appears on the next run.
+
+      --provider P       ADD a provider to the discovered scope (rarely needed)
+      --only-provider P  use ONLY P, repeatable; suppresses discovery
+                         e.g. --only-provider zai-coding-plan
+
+      If a requested provider is not available, the tool says so and repeats
+      opencode's own reason (e.g. "Provider not found: zai") instead of
+      silently ignoring it. --only-provider matching nothing is a hard error,
+      since that is always a typo or a logout.
+
+      remove / cap --set / remove --all deliberately work off the CONFIG, not
+      the catalog, so they keep working for a provider you have logged out of.
+
+  Model ids may be bare ("glm-5.3") when unambiguous, or fully qualified
+  ("zai-coding-plan/glm-5.3"). Ambiguous ids are rejected with the candidates.
+  Ids containing a slash are handled (provider/model/sub-model).
+
+  WHAT IT WILL NOT DO (safety invariants, all enforced):
+    1. Never raise a limit. Models already below the cap are reported and
+       skipped, never written. Writing cap > real context converts clean
+       auto-compaction into hard provider-side overflow errors.
+    2. Warn when the resulting trigger < 150,000 (compaction-loop territory).
+    3. Refuse --cap <= 32000 outright: no headroom left, every turn compacts.
+    4. Never guess a limit: unknown ids are preserved, not invented. A model
+       whose only known "limit" is opencode's own 200k/32k placeholder for
+       uncatalogued models is NEVER capped either.
+    5. Timestamped backup before every write + retention, then verifies via
+       "opencode debug config" that the limits actually resolved.
+    6. Provider scope is derived from \`opencode models\`, never hardcoded.
+    7. --selftest: 33 regression checks, including "never cap a placeholder".
+
+  IT REWRITES THE CONFIG AS STRICT JSON. If yours is a .jsonc with comments,
+  they are stripped and a warning is printed (the backup holds the original).
+
+  It deep-merges only provider.<p>.models.<id>.limit - \$schema, plugins,
+  compaction, disabled_providers, provider options and any apiKey are
+  preserved untouched.
+
+--------------------------------------------------------------------------------
+1. A WORKED EXAMPLE - WHAT A MANAGED SETUP LOOKS LIKE
+--------------------------------------------------------------------------------
+
+  This is one real setup, shown so the shape is concrete. Yours will differ;
+  `opencode-model-caps list` shows your own state.
+
+  ~/.config/opencode/opencode.json contained (managed by opencode-model-caps):
+
+    "provider": {
+      "opencode-go":           { "models": { ...27 entries... } },
+      "zai-coding-plan":       { "models": { ...3  entries... } },
+      "opencode":              { "models": { ...3  entries... } }
+    },
+    "disabled_providers": ["xiaomi-token-plan-ams"],
+    "compaction": { "auto": true }
+
+  33 model limits, all resolving to a 318,000 trigger
+  (350000 - min(output, 32000)); the harness resolves all of them.
+
+  THE MODEL BROWSER, AFTER THE CLEANUP:
+    42 models, all provider-served, no lowercase-slug artifacts.
+    - 16 stale entries (exo-free, space-bunny-free, deepseek-v4-flash,
+      grok-4.6, mimo-v2.5 on xiaomi, glm-5.2 on zai, ...) were dropped by
+      `opencode-model-caps clean -y`. Each was a model its provider no longer
+      serves, declared only because a limit entry referenced it.
+    - xiaomi-token-plan-ams was removed as a PLAN (opencode-provider-del):
+      credential gone from auth.json, provider block gone from the config,
+      and disabled via disabled_providers because the catalog materialises
+      the provider even with no credential. The opencode-go mimo models stay;
+      they belong to the opencode-go plan, not the Xiaomi one.
+
+  DELIBERATELY NOT CAPPED (limits left at their real values, all verified
+  stricter than the cap):
+    already below cap (7): big-pickle 200,000 / mimo-v2.6-flash-free 200,000 /
+      flint-40b-free 262,144 / nemotron-3.5-lightning-free 262,144 /
+      opencode-go/kimi-k2.7-code 262,144 ... (list --dry-run shows current)
+    placeholder-only, never capped (2): opencode/deepseek-v4.1-flash-free and
+      opencode/glm-5.3-flash-free. opencode reports a 200k/32k assumption for
+      models models.dev has not published; capping one would write a limit
+      ABOVE what the provider is assumed to accept. Their entries keep
+      opencode's own default until a real limit is known.
+
+  MAINTENANCE ROUTINE (whole job, idempotent):
+      opencode-model-caps sync --dry-run    # preview
+      opencode-model-caps sync --allow-unverified -y
+  It caps newcomers (even harness-reported-but-unpublished ones), drops
+  departed models AND browser artifacts, and leaves the murky ones visible.
+
+  Effect:
+    - Auto-compaction now triggers at 318,000 tokens instead of near the
+      full context window.
+    - Post-compaction context is roughly  baseline + ~2K summary + preserved.
+      That is ~33K in a typical project, but the baseline is NOT fixed - see
+      section 5. It ranges from 8K to 44K depending on project and agent.
+    - Config is loaded ONCE at startup -> you must restart opencode to pick
+      this up.
+
+  Full revert instructions:  opencode-compaction-help --undo
+
+--------------------------------------------------------------------------------
+2. THE FIVE THINGS THAT ARE ACTUALLY TRUE
+--------------------------------------------------------------------------------
+
+  (a) The key is "provider" (SINGULAR). "providers" is silently discarded -
+      no error, exit code 0, key absent from resolved config. Silent no-op is
+      the failure mode; always verify with 'opencode debug config'.
+
+  (b) There is NO 'threshold' setting and NO per-model compaction settings.
+      Compaction is not a percentage - it is a single token comparison against
+      the model's limit. 'provider.models.<id>' is additionalProperties:false
+      and accepts only: id, name, family, release_date, attachment, reasoning,
+      temperature, tool_call, interleaved, cost, limit, modalities,
+      experimental, status, provider, options, headers, variants.
+
+  (c) 'compaction.*' is GLOBAL ONLY. It applies to every model you use, not
+      just GLM. Only 'limit.context' is per-model. There is no way to scope a
+      compaction setting to one model.
+
+  (d) limit.context is the ONLY reliable lever. 'compaction.reserved' is
+      computed but discarded unless you also set 'limit.input' (see section 4).
+
+  (e) Legacy aliases still work and are auto-migrated at load time:
+        compaction.keep.tokens  ->  compaction.preserve_recent_tokens
+        compaction.buffer       ->  compaction.reserved
+      Prefer the modern names; the aliases are migration paths, not API.
+
+--------------------------------------------------------------------------------
+3. THE EXACT TRIGGER MATH (from the binary)
+--------------------------------------------------------------------------------
+
+  OUTPUT_TOKEN_MAX = 32000                       (hard constant)
+
+  maxOutputTokens(model) = Math.min(limit.output, 32000) || 32000
+      -> for limit.output = 131072 this is 32000
+
+  reserved = cfg.compaction?.reserved ?? Math.min(20000, maxOutputTokens(model))
+      -> defaults to 20000 for these models
+
+  trigger =
+      if (limit.input)  ->  max(0, limit.input  - reserved)
+      else              ->  max(0, limit.context - maxOutputTokens(model))
+      if (limit.context === 0) -> compaction disabled entirely
+
+  shouldCompact = tokens.total >= trigger
+      tokens.total = input + output + cache.read + cache.write
+
+  Defaults: reserve_floor = 2000, preserve_ceiling = 15000
+
+  preserve_recent_tokens =
+      cfg.compaction?.preserve_recent_tokens
+        ?? Math.min(15000, Math.max(2000, floor(trigger * 0.25)))
+
+  --> With the current config:
+        trigger  = 350000 - 32000 = 318,000
+        preserve = 20000 (explicitly set, overriding the 15000 default)
+
+--------------------------------------------------------------------------------
+4. THE 'reserved' TRAP  (why buffer:15000 does nothing here)
+--------------------------------------------------------------------------------
+
+  Read the branch again:
+
+      let l = cfg.compaction?.reserved ?? ...;      // computed...
+      return limit.input
+        ? Math.max(0, limit.input - l)              // ...and used HERE
+        : Math.max(0, limit.context - maxOutputTokens(model));  // NOT used here
+
+  'reserved' only participates when limit.input is set. models.json declares
+  only context+output for GLM, so limit.input is undefined and 'reserved' is
+  dead config. Setting compaction.buffer / compaction.reserved alone will
+  change nothing.
+
+  If you genuinely need 'reserved' to be live, you must ALSO set limit.input:
+
+      "limit": { "context": 350000, "input": 350000, "output": 131072 }
+      "compaction": { "reserved": 32000 }
+      -> trigger = 350000 - 32000 = 318000   (identical result)
+
+  Not worth the extra moving part unless you want to tune the headroom without
+  touching context.
+
+--------------------------------------------------------------------------------
+5. FLOOR VALUES - THE REAL COST DRIVER
+--------------------------------------------------------------------------------
+
+  THE BASELINE IS NOT FIXED - IT IS MEASURED, NOT ASSUMED
+
+  "Baseline" = system prompt + tool definitions + project instructions, i.e.
+  the unavoidable floor of any post-compaction context. It varies a lot by
+  project AND by agent (plan mode carries a much larger tool surface).
+
+  The numbers below were measured on the machine this guide was written on.
+  They are here to show the SHAPE of the spread - a big project in plan mode
+  can carry four times the baseline of a small one in build mode. Your own
+  numbers will differ; measure yours (section 7 has the commands).
+
+      project / agent                                   baseline
+      ~/projects/big-repo                 plan          44,266
+      ~/notes/personal                    plan          14,616
+      ~                                   plan          13,959
+      ~/projects/blog                     plan          12,688
+      /tmp/scratch                        build         11,616
+      ~/projects/site                     build         11,377
+      ~/projects/toolbox                  build         10,036
+      ~/projects/blog                     build          9,258
+      ~/projects/app                      build          8,732
+      ~/projects/cv                       build          8,111
+
+      generated compaction summary                        ~1,400-2,000
+
+  So: post-compaction total ~= baseline + ~2,000 + preserve_recent_tokens
+
+      preserve 20000 -> typical project ~33K, big-repo+plan ~66K
+      preserve 15000 -> typical project ~28K, big-repo+plan ~61K
+      preserve 10000 -> typical project ~23K, big-repo+plan ~56K
+      preserve  8000 -> typical project ~21K, big-repo+plan ~54K
+
+  REAL HISTORICAL MEASUREMENT (not an estimate) - a session in a large
+  project that compacted at 536,626 tokens:
+
+      before compaction  536,626
+      compaction run     341,954   (summary generation)
+      AFTER compaction    51,360   <-- actual post-compaction context
+      then 86,171 / 87,409 / 89,222 as the session resumed
+
+  That run used opencode's DEFAULT preserve (15000) and still landed at 51,360
+  - already over a 50K ceiling, purely because that project's baseline is
+  large. Treated as roughly 36K baseline + 15K preserved + ~1.4K summary.
+
+  HONEST LIMITATION OF THE "UNDER 50K" GOAL
+      A hard <50K guarantee in EVERY project cannot be delivered by
+      preserve_recent_tokens alone, because in that project the baseline
+      alone is ~44K. The floor is set by system prompt + tools + AGENTS.md,
+      not by compaction settings.
+
+      To actually hold 50K everywhere you must lower the baseline:
+        - trim a large AGENTS.md / CLAUDE.md in that project
+        - prefer the build agent over plan where the plan tools are not needed
+        - lower "tool_output".max_lines / max_bytes to shrink tool results
+      Then keep preserve_recent_tokens low enough that
+          preserve <= 50000 - baseline - 3000
+
+      Rule of thumb for a ceiling C in a project with a known baseline B:
+          preserve_recent_tokens <= C - B - 3000
+          If B + 3000 already exceeds C, no preserve value can save you.
+
+  THE TRAP TRIGGER <= 0 (not fixable by capping)
+      trigger = context - min(output, 32000). If a model declares output >=
+      context, the trigger is 0 or negative and compaction fires on EVERY turn,
+      forever. Raising limit.context would exceed the provider's real limit,
+      so there is no cap value that rescues these - they are simply unusable
+      in the agent loop.
+
+      Four such models exist on xiaomi-token-plan-ams (context 8,192, output
+      8,192 - all TTS / speech models, not chat models):
+          mimo-v2-tts, mimo-v2.5-tts,
+          mimo-v2.5-tts-voiceclone, mimo-v2.5-tts-voicedesign
+
+      `opencode-model-caps list` flags these in red as "[!] no usable context"
+      and repeats them in a footer summary. They are correctly skipped by
+      cap-all as "already below cap".
+
+  TRIGGER ARITHMETIC REQUIRES min(), NOT A CONSTANT
+      A model whose output is BELOW 32000 has a much smaller real trigger than
+      context - 32000 suggests. Example: context 8,192 / output 8,192 has a
+      real trigger of 0, not -23,808. The tool once displayed the latter for
+      exactly this reason. Always read the TRIGGER column, never do the
+      subtraction by hand with 32000.
+
+  THE COMPACTION LOOP TRAP - TESTED AND CONFIRMED
+      A throwaway test with limit.context = 40000 produced 16 compactions in
+      one short session. Trigger was 40000 - 32000 = 8000, which is BELOW the
+      11,616-token baseline - so every single turn exceeded the trigger and
+      compacted again immediately, forever.
+
+      Rule: limit.context must be comfortably greater than
+            32000 (OUTPUT_TOKEN_MAX) + your baseline (~12K) + a few turns.
+      Practical minimum: ~120,000. Anything near 350,000 is very safe.
+
+--------------------------------------------------------------------------------
+6. RECIPES
+--------------------------------------------------------------------------------
+
+  A) Compacting EARLIER (lower ceiling)
+     Lower limit.context. The trigger falls by the same amount.
+         trigger = limit.context - 32000
+     Session length scales linearly with the number.
+
+  B) Compacting LATER (higher ceiling, more context per session)
+     Raise limit.context. Must stay under the provider's real limit:
+         opencode-go/glm-5.3-flash      real limit 1,000,000
+         zai-coding-plan/glm-5.3-flash  real limit 1,000,000
+     Going above the real limit gives you 400-style hard overflow errors
+     instead of a clean auto-compaction.
+
+  C) Keeping MORE recent work after compaction
+     Raise compaction.preserve_recent_tokens (global, affects all models).
+     Re-check the arithmetic in section 5 before you do.
+
+  D) Keeping LESS, for very tight budgets
+     Lower preserve_recent_tokens. 10000 -> post-compaction ~23K.
+
+  E) Bounding by TURNS instead of tokens
+         "compaction": { "tail_turns": 8 }
+     Both limits apply; whichever binds first wins. Walks backwards from the
+     newest user turn and stops when adding the next would exceed the token
+     budget.
+     EDGE CASE: tail_turns: 0 means "keep no tail at all" - summary only.
+     Leave it unset to let the token budget be the only constraint.
+
+  F) Enabling tool-output pruning
+         "compaction": { "prune": true }
+     Marks old tool outputs as compacted once >40000 tokens are prunable, and
+     only acts if that exceeds 20000. Off by default. Helps long tool-heavy
+     sessions.
+
+  G) Turning auto-compaction OFF entirely
+         "compaction": { "auto": false }
+     Manual /compact still works.
+
+  H) Applying limits to other models
+     Just add entries. Every model is keyed provider -> model-id:
+         "provider": {
+           "zai-coding-plan": {
+             "models": {
+               "glm-5.3": { "limit": { "context": 350000, "output": 131072 } },
+               "glm-4.7": { "limit": { "context": 350000, "output": 131072 } }
+             }
+           }
+         }
+     List what exists:
+         opencode models
+
+--------------------------------------------------------------------------------
+7. VERIFICATION TOOLKIT
+--------------------------------------------------------------------------------
+
+  SCHEMA / MERGE CHECK (read-only, safe, no side effects)
+      opencode debug config | grep -A6 glm-5.3-flash
+
+  DRY-RUN A CONFIG WITHOUT TOUCHING THE FILE
+      OPENCODE_CONFIG_CONTENT='{"provider":{"zai-coding-plan":{"models":{"glm-5.3-flash":{"limit":{"context":350000,"output":131072}}}}}}' \
+        opencode debug config
+      This merges on top of the real config as a final local-scope layer.
+      Useful for checking a value before committing to it.
+
+  MATH CALCULATOR
+      limit.context = N
+      -> trigger   = N - 32000
+      -> preserve  = min(15000, max(2000, floor(trigger * 0.25))) unless set
+      -> if trigger < ~12000 you have created a compaction loop. See 5.
+
+  DID COMPACTION ACTUALLY FIRE? (the trick is easy to get wrong)
+      Compaction is NOT stored with role "compaction" in this version. It is
+      stored as a normal assistant message whose 'agent' field is
+      "compaction". Querying for a compaction ROLE silently returns zero and
+      will convince you compaction never ran when it ran 16 times.
+
+      sqlite3 is not installed here, so use python:
+
+        python3 - <<PY
+        import sqlite3, json, shutil
+        shutil.copy("$HOME/.local/share/opencode/opencode.db", "/tmp/oc.db")
+        for s in ("-wal", "-shm"):
+            shutil.copy(f"$HOME/.local/share/opencode/opencode.db{s}", f"/tmp/oc.db{s}")
+        c = sqlite3.connect("/tmp/oc.db")
+        for sid, title in c.execute(
+            "select id,title from session order by time_created desc limit 5"
+        ).fetchall():
+            n = peak = 0
+            for (d,) in c.execute("select data from message where session_id=?", (sid,)).fetchall():
+                j = json.loads(d)
+                if j.get("role") != "assistant":
+                    continue
+                if j.get("agent") == "compaction":
+                    n += 1
+                peak = max(peak, (j.get("tokens") or {}).get("total", 0))
+            print(f"{sid} | {(title or '')[:30]:32s} compactions={n} peak_total={peak:,}")
+        PY
+
+      Copy opencode.db AND its -wal / -shm sidecars. Copying the .db alone
+      misses every uncheckpointed write, including the newest session.
+
+  MEASURE POST-COMPACTION SIZE
+      After a compaction, the NEXT assistant message's
+      tokens.total IS the post-compaction context size.
+      Assert it is under your ceiling. This is the only honest measurement -
+      do not estimate it from the config.
+
+      Extract it from the DB by walking forward from a compaction message and
+      taking the next assistant row:
+        for each message, if agent == 'compaction', the following assistant
+        message's tokens.total is the post-compaction size.
+
+      Historical reference point: 51,360 after a compaction in a
+      baseline-heavy project, with the default preserve of 15000.
+
+--------------------------------------------------------------------------------
+7b. XIAOMI / MiMo INTERMITTENT 400s - AND THE nothink VARIANT
+--------------------------------------------------------------------------------
+
+  SYMPTOM
+      "Invalid request parameters" / BadRequestError / code=400, mid-session,
+      only on xiaomi-token-plan-ams. Turns are fine until enough tool calls
+      accumulate in history, then requests start failing.
+
+  ROOT CAUSE (Xiaomi-documented)
+      https://mimo.mi.com/docs/en-US/tokenplan/integration/opencode
+      When deep thinking is on and history contains tool calls, every later
+      round that contains tool calls MUST pass back the assistant's
+      reasoning_content. If it is missing, the API returns 400.
+
+  CONFIRMED LOCALLY
+      - exactly 2 such 400s in opencode.log, both mimo-v2.6-pro
+      - the failing session had 53+ tool calls in history before the first 400
+      - NOT sticky: the same session carried on successfully for hours after
+
+  WHY opencode cannot avoid it by default
+      opencode never sends MiMo's non-standard thinking.type parameter (all
+      thinking/reasoningContent handling in its bundle is Anthropic-protocol
+      only), and MiMo defaults thinking ON for mimo-v2.5 / v2.6. So there is
+      no reasoning off-switch in the UI, and disabling the reasoning capability
+      alone does not help.
+
+  THE FIX - a 'nothink' model variant, added to all four xiaomi mimo models
+      "xiaomi-token-plan-ams": { "models": { "mimo-v2.6-pro": {
+          "limit": { "context": 350000, "output": 131072 },
+          "variants": { "nothink": { "thinking": { "type": "disabled" } } } } } }
+
+      Switch to it per session in the TUI when a session starts 400ing.
+      Thinking stays on (full quality) the rest of the time.
+
+  MEASURED EFFECT (mimo-v2.6-pro, same prompt)
+      default variant        reasoning_tokens = 2923 / 5067 / 14954 (your runs)
+      variant nothink        reasoning_tokens = 0
+
+  TWO SHAPE MISTAKES THAT ARE EASY TO MAKE
+      1. Do NOT nest under an extra "options" key. The variant body IS the
+         providerOptions bag, so it must be:
+             "nothink": { "thinking": { "type": "disabled" } }
+         Writing it as { "options": { "thinking": ... } } silently does
+         nothing - the run succeeds and still reports ~15 reasoning tokens.
+      2. Model-level (non-variant) form has an extra "options" level:
+             "mimo-v2.6-pro": { "options": { "thinking": {...} } }
+         i.e. plain options are nested, but variant options are not.
+
+  VERIFY AFTER ANY CHANGE
+      opencode run -m xiaomi-token-plan-ams/mimo-v2.6-pro --variant nothink \
+        "Reply with exactly: OK"
+      then check reasoning_tokens on the resulting message - it must be 0.
+      A non-zero value means the field did not reach the request body.
+
+  ALTERNATIVE WHEN A 400 STILL HAPPENS
+      /compact (or /magic-compact). The documented trigger is HISTORICAL
+      tool-call messages, so dropping them clears it. See section 7.
+
+  TIME-SENSITIVE: MiMo v2.5 deprecation
+      mimo-v2.5 and mimo-v2.5-pro auto-route to v2.6 on 14 Oct 2026 18:00
+      (UTC+8) and their IDs become INVALID on 21 Oct 2026 10:00 (UTC+8).
+      The nothink variant is currently defined on all four models; the two v2.5
+      entries become dead after the 21st and should be dropped.
+
+--------------------------------------------------------------------------------
+8. RELATED PLUGIN: magic-compact (lossless, MANUAL)
+--------------------------------------------------------------------------------
+
+  Installed as a plugin; adds three commands:
+
+      /magic-compact [keepTurns]   lossless context compression
+      /magic-trim    [keepTurns]   trim historical tool inputs/outputs
+      /magic-stats                 token + cost savings so far
+
+  It is MANUAL ONLY - it hooks 'command.execute.before', not the auto-compaction
+  path, so it does NOT interfere with anything in this document.
+
+  Complements the native path well: run /magic-trim in the 50K-318K band to cut
+  bulk losslessly, and let native auto-compaction handle the 318K+ ceiling.
+
+  Recover anything it removed with the read_omitted_content tool, using the
+  Content ID printed in the omission notice.
+
+--------------------------------------------------------------------------------
+9. GOTCHAS, RANKED BY HOW MUCH TIME THEY WILL WASTE
+--------------------------------------------------------------------------------
+
+  1. "providers" vs "provider" - silent no-op, no warning, exit 0.
+  2. Looking for role "compaction" in the DB - it is agent "compaction".
+  3. Copying opencode.db without -wal/-shm - newest sessions are missing.
+  4. compaction.reserved doing nothing unless limit.input is also set.
+  5. Setting limit.context below ~120000 - infinite compaction loop (verified).
+  6. Compacting too eagerly - each compaction re-summarises and loses detail.
+     Sessions have previously peaked around 549K tokens.
+  7. Forgetting that compaction.* is global and silently changes every other
+     model's post-compaction behaviour.
+  8. Expecting a change to apply live - config loads once, restart required.
+================================================================================
+BODY_EOF

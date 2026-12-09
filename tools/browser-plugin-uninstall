@@ -1,0 +1,98 @@
+#!/bin/bash
+# Remove the browser plugin from OpenCode's global config.
+#
+# Removes BOTH browser integrations:
+#   - the @vymalo/opencode-browser plugin entry (and any earlier
+#     opencode-browser / @browsermcp/mcp plugin entry)
+#   - the browsermcp MCP server block
+#
+# opencode accepts the MCP server map in two shapes and normalises the flat
+# one into `mcp.servers` in memory, so BOTH spellings are removed:
+#   mcp.browsermcp             (legacy, flat)
+#   mcp.servers.browsermcp     (current)
+#
+# Only those. Other plugins and other MCP servers are left alone — the previous
+# version of this script ran `jq 'del(.mcp)'`, which deleted the entire mcp
+# section and so took every unrelated MCP server with it.
+#
+# Idempotent: safe to run when nothing is installed. The config is backed up
+# before any edit. Use --purge to also delete the stored bridge token and stop
+# the plugin being preloaded into the npm cache.
+
+set -euo pipefail
+
+CONFIG="$HOME/.config/opencode/opencode.json"
+BRIDGE_STATE="$HOME/.local/state/opencode-browser"
+PURGE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --purge) PURGE=1 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "error: jq is required (apt install jq)" >&2
+  exit 1
+fi
+
+if [ ! -f "$CONFIG" ]; then
+  echo "no config at $CONFIG — nothing to remove"
+  [ "$PURGE" -eq 1 ] && rm -rf "$BRIDGE_STATE"
+  exit 0
+fi
+
+BACKUP="$CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
+cp "$CONFIG" "$BACKUP"
+echo "backed up config -> $BACKUP"
+
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+JQ_FILTER="$(mktemp)"
+cat > "$JQ_FILTER" <<'JQEOF'
+. as $config
+| (if (.plugin | type) == "array" then .plugin else [] end) as $existing
+| .plugin = [
+    $existing[]
+    | select(
+        (if type == "string" then . else (.[0] // "") end) as $n
+        | ($n != "@vymalo/opencode-browser"
+           and $n != "opencode-browser"
+           and $n != "@browsermcp/mcp")
+      )
+  ]
+| del(.mcp.browsermcp)
+| del(.mcp.servers.browsermcp)
+| if ((.mcp.servers // {}) | length) == 0 then del(.mcp.servers) else . end
+| if ((.mcp // {}) | length) == 0 then del(.mcp) else . end
+JQEOF
+
+jq -r -f "$JQ_FILTER" "$CONFIG" > "$TMP"
+rm -f "$JQ_FILTER"
+
+# A plugin list left empty is noise; drop the key entirely.
+if [ "$(jq -r 'if (.plugin // empty) then (.plugin | length) else 0 end' "$TMP")" = "0" ]; then
+  jq 'del(.plugin)' "$TMP" > "$TMP.2" && mv "$TMP.2" "$TMP"
+fi
+
+mv "$TMP" "$CONFIG"
+trap - EXIT
+
+if [ "$PURGE" -eq 1 ]; then
+  rm -rf "$BRIDGE_STATE"
+  rm -rf /tmp/opencode-browser-bridge.json
+  echo "purged stored bridge token"
+  # -g is scoped to the global prefix only, so unrelated cache entries survive.
+  npm cache clean --force -g >/dev/null 2>&1 || true
+  echo "cleared global npm cache"
+fi
+
+echo "browser plugin removed"
+echo
+echo "config now reads:"
+jq '{plugin, mcp: (.mcp // "none")}' "$CONFIG"
+echo
+echo "restart opencode to drop the bridge process"
