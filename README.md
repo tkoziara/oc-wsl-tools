@@ -262,11 +262,16 @@ say so themselves when you run them.
 ## Development
 
 ```sh
+./test/install-test.sh               # the install/uninstall suite (23 checks)
+
 python3 -m py_compile tools/opencode-model-caps tools/opencode-provider-del
 bash -n install.sh uninstall.sh lib/common.sh
 opencode-model-caps --selftest        # 33 checks
 opencode-provider-del --selftest      # 11 checks
 ```
+
+The install/uninstall suite runs against a throwaway `HOME`, so it never
+touches your real `~/.local/bin` or your configuration.
 
 ## License
 
