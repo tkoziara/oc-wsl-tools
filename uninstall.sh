@@ -117,6 +117,11 @@ done
 # cleanup
 # --------------------------------------------------------------------------
 
+# An empty directory the installer created is removed too. Only if it is
+# empty: a directory that still holds something is not this script's to
+# delete.
+rmdir "$OPENCODE_SCRIPTS_DIR" 2>/dev/null && ok "removed the empty $OPENCODE_SCRIPTS_DIR"
+
 if [ "$OPT_PURGE" = 1 ]; then
     if [ "$OPT_KEEP_STATE" = 1 ]; then
         rm -f "$MANIFEST"
